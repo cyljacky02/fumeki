@@ -41,11 +41,11 @@ Status values:
 | ER-07a | – | **Crash between provider result and commit.** The result is journaled and then published. After a restart, `Recover` publishes it with no new provider call. Exactly one case results, a different-key replay is idempotent, and a different command conflicts. | `TestFinishedProviderRunIsPublishedAfterRestart`; new `TestTARGETEDCrashAfterProviderRunCreatesAtMostOneCase` | Verified pass (TARGETED) | — |
 | ER-07b | P3 | **A crash during the Codex process** leaves an interrupted attempt with no completed run. It needs an explicit requeue. | `service.go` | Potential risk (accepted) | Shown as "provider attempt pending or interrupted". |
 | ER-07c | P2 | **The scope lock was held across the Codex call.** A scope change stalled intake pages for up to the 2-minute deadline. | New `TestTARGETEDScopeChangeDuringAnalysisDoesNotStallIntake`: red (2.8 s stall) before the fix, green after | Fixed (`7cefc79`) | `Request.Admit` re-checks scope immediately before the provider call. |
-| ER-08 | P3 | **Legacy schema 8 revisions with a NULL subject** defer analysis with a generic "body not ready" reason, and there is no remediation path. | m1-evidence native upgrade | Confirmed defect, deferred | Give a precise reason. Supersede the revision when it is refetched. No live schema 8 data exists. |
+| ER-08 | P3 | **Legacy schema 8 revisions with a NULL subject** deferred analysis with a generic "body not ready" reason. | m1-evidence native upgrade; `TestAnalyzeKeepsThePreciseEvidenceNotReadyReason` | Fixed (`408f49f`): the deferral now names the legacy revision | A refetch or supersede path is still deferred. No live schema 8 data exists. |
 | ER-09 | P3 | **Deny-root permission-profile fallback.** | Ledger: the macOS profile admitted a `/private/tmp` canary | **DEFERRED — Formal Release Gate** | Not implemented and not planned before Formal Release (ADR 0009). |
-| ER-10 | P3 | **Every rejected unauthenticated request appends an immutable audit row.** Any web page can grow the database. | Risk-review experiment: 500 POSTs produced 500 rows | Confirmed defect, deferred | Aggregate or rate-limit denial audits per reason. |
-| ER-11 | P3 | **`POST /mail/{id}/analyze` returns 202 `queued` when nothing is queued** (`ON CONFLICT DO NOTHING`). | `app.go`, `jobs.go` | Confirmed defect, deferred | Return the existing job state, or requeue `needs_attention`. |
-| ER-12 | P3 | **A crash leaves `fumeki-codex-*` per-run directories** in the user's `TMPDIR`. | `runner.go` | Deferred | Sweep them at startup. |
+| ER-10 | P3 | **Every rejected unauthenticated request appended an immutable audit row.** | 500 cross-site POSTs produced 500 rows; `TestUnauthenticatedDenialAuditsAreAggregated` produces 1 | Fixed (`408f49f`) | Denials are aggregated per reason per minute with a suppressed count, and every request is still refused. |
+| ER-11 | P3 | **`POST /mail/{id}/analyze` returned 202 `queued` when nothing was queued.** | `TestTARGETEDRepeatedAnalysisRequestIsHonest` | Fixed (`408f49f`, `51dac84`) | A `needs_attention` job is requeued with a new basis. An already analyzed revision returns 409. |
+| ER-12 | P3 | **A crash left `fumeki-codex-*` per-run directories.** | `TestSweepRemovesOnlyStaleRunDirectories` | Fixed (`408f49f`) | — |
 
 ## Table B — Standards
 
@@ -58,10 +58,10 @@ Sources: AGENTS.md, GLOSSARY.md, ADR 0001–0008, decisions.md E1–E5, and #20 
 | SB-03 | ADR 0006: "A page transaction holds only MailSync rows, enqueued jobs and the next checkpoint" | `app/app.go:44` ← `mailsync/intake.go`; `evidence/identity.go` | The intake page transaction writes `evidence_observed_reply_headers`, which Evidence owns. | P2 | Carry the headers in the evidence job payload. |
 | SB-04 | #20: "Every exported module entry point takes an Actor"; denials audited in their own transaction | `app/app.go` case dependencies; `registry.LatestTx`; `decision.GetBasisTx`/`GetProposalTx` | The app hard-codes `access.Operator()`. Denials inside a transaction are not audited. Latent, because only the operator reaches Commit. | P2 | Thread the actor through `cases.Dependencies`. |
 | SB-05 | Same | `jobs.List/Requeue`, `audit.Recent`, `DeviceAuth.Login` | Kernel entry points take no Actor, and `DeviceAuth.Login` is unused. | P2 | Record a kernel exemption in an ADR, or add the checks. Delete the unused login. |
-| SB-06 | ADR 0001: "automation eligibility, a pure function producing Auto/Review/Deferred" | `decision/policy.go`, `service.go` | There is no eligibility function; the disposition is set inline. | P2 | Add `eligibility(Classification) Disposition` with a table test. |
+| SB-06 | ADR 0001: "automation eligibility, a pure function producing Auto/Review/Deferred" | `decision/policy.go` `eligibility` | The disposition was set inline. | P2 | **Fixed** (`dfc994f`): one pure `eligibility(kind)`, with a table test. M1 never returns Auto. |
 | SB-07 | AGENTS.md: use GLOSSARY vocabulary (Mailbox Item vs mailbox) | `decision/model.go` `MailboxID`; `app.go` exclusions | `mailbox_id` holds a Mailbox Item ID. Exclusions store an item ID in `logical_email_id`. | P2 | Rename to `mailbox_item_id`. Leave `logical_email_id` NULL for exclusions. |
 | SB-08 | #20: no long transaction or lock around AI calls | `mailsync/items.go` `WithCandidate` | The scope lock was held across Codex (see ER-07c). | P2 | **Fixed** (`7cefc79`). |
-| SB-09 | #20: tests use the application seam; the decision table covers "× aspect" | `decision/service_test.go`, `cases/admissibility_test.go` | Tests drove unexported helpers, and a test-only helper duplicated Analyze's journal steps. The table covers only the title aspect. | P2 | **Partly fixed:** with the E1 launcher gone, the crash test drives production `Analyze` with a stub CLI, and `export_test.go` was deleted. Still open: extend the admissibility table to every aspect. |
+| SB-09 | #20: tests use the application seam; the decision table covers "× aspect" | `decision/crash_cases_test.go`, `cases/admissibility_test.go`, `cases/stories_test.go` | Tests drove unexported helpers, and the decision table covered only the title aspect. | P2 | **Fixed** (`592dcfa`, `51dac84`): the crash test drives production `Analyze` with a stub CLI. `TestAdmissibilityEveryAspect` and `TestTARGETEDCommitAuthorityAndStalenessPerAspect` cover all six aspects. |
 | SB-10 | #20: "versioned migrations; a failed migration stops startup safely" | `app/app.go`, `store.go` | Versions are positional, and there is no failed-migration or 8→11 test (8→11 was checked natively by hand). | P3 | Use an explicit migration registry, plus a failing-migration test. |
 | SB-11 | ADR 0008: modules own their transaction boundaries | `app/routes.go`, `app.go` | The app opens transactions to call `GetBasisTx` and `jobs.Enqueue`. | P3 | Add module-owned entry points. |
 | SB-12 | ADR 0008: store is the kernel | `decision/service.go` `newBasis` | Raw SQL reads `commit_clock`. | P3 | Add `store.CurrentCommit`. |
@@ -118,7 +118,7 @@ No story has LIVE evidence. "PASS (TARGETED)" means code plus a test or native s
 | #17 Append-only intake and scope history (R02) | Triggers | Page-atomicity test; native trigger check | TARGETED | PASS | — |
 | #18 Metadata first, body for candidates (R03) | `messages.go`, `items.go` | Page-atomicity test (`bodyCalls==0`) | TARGETED | PASS | — |
 | #19 Sanitized HTML (R03) | `sanitize.go`, CSP | Page-atomicity and vertical tests | TARGETED | PASS | — |
-| #20 Unfetchable mail shown pending (R03) | `evidence/service.go` | The vertical test has a 403 body but no assertion | — | PARTIAL | Assert status and reason |
+| #20 Unfetchable mail shown pending (R03) | `evidence/service.go` | `TestTARGETEDUnfetchableMailShownPendingWithReason` (403, 404 and unparseable bodies stay listed with the reason and survive a restart) | TARGETED | PASS | — |
 | #21 Logical Email dedup (R03) | `identity.go` | Page-atomicity test | TARGETED | PARTIAL | Missing Message-ID path untested |
 | #22 Outlook link and event times (R03) | `items.go` | Page-atomicity test | TARGETED | PARTIAL | webLink untested |
 | #23 Exclusion Classification Records (R04) | `items.go`, `decision.Exclude` | Vertical test | TARGETED | PASS | — |
@@ -130,21 +130,21 @@ No story has LIVE evidence. "PASS (TARGETED)" means code plus a test or native s
 | #29 Codex call provenance (R04) | Attempts and runs tables | `TestFinishedProviderRun…`; crash test | TARGETED | PARTIAL | CLI version and raw output not asserted after a real run |
 | #30 Crash never duplicates a case (R13) | Journal then publish; proposal applications | `TestTARGETEDCrashAfterProviderRunCreatesAtMostOneCase` | TARGETED | PASS | A crash during the Codex process needs a requeue (ER-07b) |
 | #31 No automatic case actions (R07) | `mutation.go` | Native `source:"ai"` → 409 | TARGETED | PASS | — |
-| #32 Review queue side by side (R07) | `ui/src/review.tsx` | None | — | NOT VERIFIED | No proposal rendered in the UI |
-| #33 Create from proposal and edit (R06) | `mutation.go`, `case-form.tsx` | `TestProposalFactProvenance`; crash test | TARGETED | PARTIAL | Collaborators and UI untested |
+| #32 Review queue side by side (R07) | `ui/src/review.tsx` | Orca browser over a canned Graph upstream with the real Codex CLI: two proposals rendered next to the email evidence | TARGETED | PASS | Real mail (A01) |
+| #33 Create from proposal and edit (R06) | `mutation.go`, `case-form.tsx` | `TestProposalFactProvenance`; browser run (accept unchanged, change owner); history test | TARGETED | PASS | — |
 | #34 Manual case from any email (R05) | `mutation.go` | Vertical test | TARGETED | PASS | — |
 | #35 One email → two cases (R05) | `(basis, issue_index)` | `TestProposalFactProvenance` | TARGETED | PASS | — |
-| #36 Link email to an existing case (R05) | `KindLinkEmail` | None | — | NOT VERIFIED | Needs a test |
+| #36 Link email to an existing case (R05) | `KindLinkEmail` | `TestTARGETEDLinkEmailToExistingCase` | TARGETED | PASS | — |
 | #37 Fact source and confirmed shown (R07) | `setFact`, `cases.tsx` | `TestProposalFactProvenance` | TARGETED | PASS | Fixed in `ebf1f9a` |
 | #38 Confirmed fact not overwritten by AI (R07) | `admissibility.go` | `TestAdmissibility`; provenance test | TARGETED | PASS | — |
-| #39 Stale proposal shown with difference (R07) | `mutation.go` `StaleError` | `TestAdmissibility` (version) | TARGETED | PARTIAL | Evidence, Registry and scope staleness untested |
-| #40 Human Correction distinct (R07) | `case_human_corrections` | None | — | PARTIAL | Recorded only when a checkbox is ticked; a changed proposal value is not prompted |
-| #41 Explicit Verified Annotation (R07) | `case_verified_annotations` | None | — | NOT VERIFIED | Needs a test |
+| #39 Stale proposal shown with difference (R07) | `mutation.go` `StaleError` | `TestTARGETEDStaleProposalBasisDifferences` (evidence, Registry, scope, per-aspect) | TARGETED | PASS | — |
+| #40 Human Correction distinct (R07) | `case_human_corrections`; `case-form.tsx` explicit choice | `TestTARGETEDHumanCorrectionIsDistinctFromBusinessChange`; browser: a changed owner requires choosing correction or business change (`52e2902`) | TARGETED | PASS | — |
+| #41 Explicit Verified Annotation (R07) | `case_verified_annotations` | `TestTARGETEDVerifiedAnnotationIsExplicitAndUnique`; browser run | TARGETED | PASS | — |
 | #42 Lifecycle starts pending; human-only changes (R06) | `mutation.go` | Provenance test (pending confirmation) | TARGETED | PASS | — |
-| #43 Who, when, learned, what, why (R12) | `persist.go` | Vertical test (counts only) | TARGETED | PARTIAL | Fields not asserted |
+| #43 Who, when, learned, what, why (R12) | `persist.go` | `TestTARGETEDOperationHistoryFields` | TARGETED | PASS | — |
 | #44 No double-apply (R13) | `commit.go` | Vertical and crash tests | TARGETED | PASS | — |
 | #45 Observed Reply with time and sender (R08) | `evidence/queries.go`, `cases/query.go` | Vertical test (header-backed reply) | TARGETED | BLOCKED (LIVE) | Sent Items header coverage (ER-05) |
-| #46 Suggest reply link, confirm or reject (R05) | `mutation.go`, `cases.tsx` | Vertical test (confirm only) | TARGETED | PARTIAL | Reject path and a reply serving two cases untested |
+| #46 Suggest reply link, confirm or reject (R05) | `mutation.go`, `cases.tsx` | `TestTARGETEDReplyLinkConfirmAndRejectAcrossTwoCases`; `TestTARGETEDOneReplyConfirmedOnOneCaseRejectedOnAnother`; browser confirm | TARGETED | PASS | Real Sent Items headers (ER-05) |
 | #47 "No observed reply" wording (R08) | `cases.tsx` | Code inspection | — | PASS | Cannot say "headers unavailable" (ER-05) |
 | #48 Restart durability (R13) | Store and ledgers | Vertical, crash and denial-restart tests | TARGETED | BLOCKED (LIVE) | POC restart is LIVE-only |
 | #49 Version Manifest (R12/R13) | `app.Doctor` | Doctor at `7cefc79` | TARGETED | PARTIAL | Not attached per record until A01 runs |
@@ -156,7 +156,7 @@ TARGETED test checklist from #20 (status after this review):
 
 | Test | Status |
 |---|---|
-| Decision table | PARTIAL: title aspect only (SB-09) |
+| Decision table | PASS: every aspect × source × confirmed × origin × freshness |
 | Crash recovery | PASS |
 | Intake failpoint | PASS |
 | BUSY_SNAPSHOT | PASS |
@@ -171,11 +171,11 @@ TARGETED test checklist from #20 (status after this review):
 
 **Deferred by owner decision (2026-12-09):** the E1 isolation canary, the separate-OS-user runner, the deny-root fallback, and "Codex isolation canary: doctor reports BLOCKED when the planted file is readable" (#20 Testing Decisions) are **DEFERRED — Formal Release Gate**.
 
-**Omissions:** delegated-login TARGETED test (the token endpoint is not injectable); link-to-existing-case and Verified Annotation tests; field-level history assertions.
+**Omissions:** delegated-login TARGETED test (the token endpoint is not injectable).
 
 **Incorrect behaviour found and fixed:** fact provenance (SB-13), scope-lock stall (ER-07c), extra-scope sign-in block (ER-03c), launcher session (ER-02b).
 
-**Open:** Human Correction is recorded only when the operator ticks a checkbox (#40).
+**Open:** none from the TARGETED review. LIVE items remain (A01, POC restart, ER-03b, ER-05).
 
 ## Independent explorer
 

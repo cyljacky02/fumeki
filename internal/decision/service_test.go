@@ -131,3 +131,16 @@ func TestFinishedProviderRunIsPublishedAfterRestart(t *testing.T) {
 		t.Fatalf("persisted attempts %d and results %d: %v", attempts, results, err)
 	}
 }
+
+func TestDoctorProbeFailsClosedAndReportsFallbackDisabled(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "db"), audit.Schema, registry.Schema, Schema, CompletionSchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	p, err := Service{DB: db, Runner: RunnerConfig{CodexPath: "/bin/sh"}}.Probe(ctx, access.Operator())
+	if err != nil || p.Status != "BLOCKED" || p.Isolation || p.Mechanism != "separate-os-user" || p.Fallback != "disabled" {
+		t.Fatalf("probe = %+v: %v", p, err)
+	}
+}

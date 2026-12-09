@@ -24,11 +24,17 @@ func (s Service) Probe(ctx context.Context, actor access.Actor) (ProbeResult, er
 	env, err := s.environment()
 	if err != nil {
 		_, cliErr := resolveCodex(s.Runner.CodexPath)
-		return ProbeResult{Status: "BLOCKED", Reason: err.Error(), Mechanism: isolationMechanism, CLIAvailable: cliErr == nil}, nil
+		return ProbeResult{Status: "BLOCKED", Reason: err.Error(), Mechanism: isolationMechanism, Fallback: fallbackStatus, CLIAvailable: cliErr == nil}, nil
 	}
 	defer env.close()
-	return s.probe(ctx, env), nil
+	result := s.probe(ctx, env)
+	result.Fallback = fallbackStatus
+	return result, nil
 }
+
+// The deny-root permission-profile fallback (E1) has no code path: its signed-in
+// canary has not been verified, so Doctor states that it is disabled.
+const fallbackStatus = "disabled"
 
 func (s Service) environment() (*runEnvironment, error) {
 	config := s.Runner

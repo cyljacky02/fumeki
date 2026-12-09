@@ -5,13 +5,18 @@ package decision
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/cyljacky02/fumeki/internal/registry"
 )
@@ -148,5 +153,104 @@ wait`)
 	state, err := exec.Command("/bin/ps", "-p", fmt.Sprint(descendant), "-o", "stat=").Output()
 	if err == nil && !strings.HasPrefix(strings.TrimSpace(string(state)), "Z") {
 		t.Fatalf("stub descendant %d remains active with state %q", descendant, state)
+	}
+}
+
+// sudo >= 1.9.14 runs commands on a new pty session when it has a controlling
+// terminal, which breaks the process-group proof. The launcher must start in
+// its own session so that it never inherits the operator's terminal.
+func TestLauncherStartsInItsOwnSession(t *testing.T) {
+	env := testEnvironment(t, "")
+	pidFile, release := filepath.Join(env.root, "pid"), filepath.Join(env.root, "release")
+	script := fmt.Sprintf("#!/bin/sh\nprintf '%%s' \"$$\" > %q\nwhile [ ! -e %q ]; do sleep 0.05; done\n", pidFile, release)
+	if err := os.WriteFile(env.config.CodexPath, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	session := make(chan error, 1)
+	go func() {
+		defer os.WriteFile(release, nil, 0600)
+		for deadline := time.Now().Add(4 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+			data, err := os.ReadFile(pidFile)
+			if err != nil || len(data) == 0 {
+				continue
+			}
+			var pid int
+			if _, err := fmt.Sscan(string(data), &pid); err != nil {
+				session <- err
+				return
+			}
+			sid, err := unix.Getsid(pid)
+			if err == nil && sid != pid {
+				err = fmt.Errorf("runner pid %d is in session %d, not its own", pid, sid)
+			}
+			session <- err
+			return
+		}
+		session <- errors.New("stub never reported its pid")
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	r := env.invoke(ctx, nil, "--version")
+	if err := <-session; err != nil {
+		t.Fatal(err)
+	}
+	if r.err != nil || !r.verified {
+		t.Fatalf("invoke = %+v", r)
+	}
+}
+
+func TestRunnerStagedFilesIgnoreUmask(t *testing.T) {
+	old := syscall.Umask(0077)
+	defer syscall.Umask(old)
+	root := t.TempDir()
+	work, control, err := stageRunnerFiles(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	schema := filepath.Join(root, "response-schema.json")
+	if err := writeRunnerReadable(schema, []byte(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]os.FileMode{root: 0711, work: 0555, control: 0644, schema: 0644} {
+		info, err := os.Stat(path)
+		if err != nil || info.Mode().Perm() != want {
+			t.Fatalf("%s mode = %v (want %v): %v", path, info.Mode().Perm(), want, err)
+		}
+	}
+}
+
+func TestExecuteDisablesToolSurfacesOutsideTheSandbox(t *testing.T) {
+	env := testEnvironment(t, "")
+	var checks strings.Builder
+	for _, feature := range disabledFeatures {
+		fmt.Fprintf(&checks, "case \" $* \" in *\" --disable %s \"*) :;; *) echo missing %s >&2; exit 90;; esac\n", feature, feature)
+	}
+	script := "#!/bin/sh\n" + checks.String() + "/bin/cat >/dev/null\nexit 0\n"
+	if err := os.WriteFile(env.config.CodexPath, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if r := env.execute(ctx, []byte(`{}`), []byte("synthetic")); r.err != nil {
+		t.Fatalf("execute = %v, stderr %s", r.err, r.stderr)
+	}
+	for _, required := range []string{"apps", "plugins", "browser_use", "computer_use", "hooks"} {
+		if !slices.Contains(disabledFeatures, required) {
+			t.Fatalf("feature %s is not disabled", required)
+		}
+	}
+}
+
+func TestProtectedPathsIncludeAppHomeAndPrivateTemp(t *testing.T) {
+	paths := protectedPaths("/data/MailOps", "/Users/app", "/var/folders/xx/yy/T/", []string{"/extra"})
+	for _, want := range []string{"/data/MailOps", "/extra", "/Users/app", "/Users/app/.codex", "/Users/app/Library/Keychains", "/var/folders/xx/yy/T"} {
+		if !slices.Contains(paths, want) {
+			t.Fatalf("protected paths %v lack %s", paths, want)
+		}
+	}
+	for _, shared := range []string{"/tmp", "/private/tmp", "/tmp/"} {
+		if got := protectedPaths("/d", "/h", shared, nil); slices.Contains(got, filepath.Clean(shared)) {
+			t.Fatalf("shared temp root %s must not be protected: the runner work root lives there", shared)
+		}
 	}
 }

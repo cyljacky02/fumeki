@@ -1,5 +1,19 @@
 package evidence
 
+const HeaderSchema = `
+CREATE TABLE evidence_observed_reply_headers (
+ item_id TEXT NOT NULL REFERENCES mailbox_items(id), fingerprint TEXT NOT NULL,
+ header TEXT NOT NULL, ordinal INTEGER NOT NULL, message_id TEXT NOT NULL COLLATE BINARY,
+ ref TEXT NOT NULL UNIQUE,
+ PRIMARY KEY(item_id,fingerprint,header,message_id)
+);
+CREATE INDEX evidence_observed_reply_lookup ON evidence_observed_reply_headers(message_id);
+CREATE TRIGGER evidence_observed_no_update BEFORE UPDATE ON evidence_observed_reply_headers BEGIN SELECT RAISE(ABORT, 'immutable observed header'); END;
+CREATE TRIGGER evidence_observed_no_delete BEFORE DELETE ON evidence_observed_reply_headers BEGIN SELECT RAISE(ABORT, 'immutable observed header'); END;
+`
+
+const SubjectSchema = `ALTER TABLE evidence_revisions ADD COLUMN subject TEXT;`
+
 const Schema = `
 CREATE TABLE logical_emails (
   id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, mailbox_id TEXT NOT NULL,

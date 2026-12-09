@@ -85,6 +85,9 @@ func (s *Service) startIntake(ctx context.Context, enqueue EnqueueIntakeFunc) (R
 			if err := recordRound(ctx, tx, result.ID, "queued", "", time.Time{}); err != nil {
 				return err
 			}
+			if err := s.enqueueScopeExclusions(ctx, tx, scope, now); err != nil {
+				return err
+			}
 			for _, id := range scope.FolderIDs {
 				if _, err := tx.ExecContext(ctx, `INSERT INTO mail_folder_progress(round_id,folder_id) VALUES(?,?)`, result.ID, id); err != nil {
 					return err
@@ -218,7 +221,7 @@ func (s *Service) runPage(ctx context.Context, r Round) (bool, error) {
 				return err
 			}
 			if s.enqueue != nil {
-				if err := s.enqueue(ctx, tx, item.ID, item.Fingerprint, item.Reason); err != nil {
+				if err := s.enqueue(ctx, tx, item.ID, item.Fingerprint, item.Reason, msg.Headers); err != nil {
 					return err
 				}
 			}

@@ -66,6 +66,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	directory := fs.String("data-dir", defaultDir, "protected local data directory")
 	var tenant, client, registryPath, codexPath, codexHome, runnerUser *string
 	var runnerUID *int
+	var reauth *bool
 	var port *int
 	switch args[0] {
 	case "serve":
@@ -78,6 +79,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		codexHome = fs.String("codex-home", "", "dedicated CODEX_HOME owned by the runner account")
 		runnerUser = fs.String("runner-user", "", "distinct local runner account, used with non-interactive sudo")
 		runnerUID = fs.Int("runner-uid", -1, "Unix UID of the distinct runner account")
+		reauth = fs.Bool("reauth", false, "start a fresh delegated Graph login")
 	case "doctor":
 	default:
 		return errors.New("use mailops serve, setup, or doctor")
@@ -130,7 +132,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 			return err
 		}
 		a := app.New(db, mailsync.NewGraph(auth, nil), auth, cfg.runner(db.Dir), buildVersion())
-		return setup(ctx, current, out, a, *registryPath)
+		return setup(ctx, current, out, a, *registryPath, *reauth)
 	}
 	var auth *mailsync.DeviceAuth
 	if cfg.ClientID != "" {
@@ -210,10 +212,10 @@ func doctor(ctx context.Context, out io.Writer, a *app.App) error {
 	return enc.Encode(p)
 }
 
-func setup(ctx context.Context, in *bufio.Reader, out io.Writer, a *app.App, registryPath string) error {
+func setup(ctx context.Context, in *bufio.Reader, out io.Writer, a *app.App, registryPath string, reauth bool) error {
 	actor := access.Operator()
 	var errs []error
-	if _, err := a.GraphAuth.Status(ctx); err != nil {
+	if _, err := a.GraphAuth.Status(ctx); reauth || err != nil {
 		err = a.Mail.Login(ctx, actor, a.GraphAuth, func(p mailsync.DevicePrompt) {
 			fmt.Fprintf(out, "Open %s and enter %s within %.0f minutes.\n", p.VerificationURI, p.UserCode, p.ExpiresIn.Minutes())
 		})

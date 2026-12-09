@@ -121,6 +121,9 @@ func (t readOnlyTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		return nil, &Failure{Kind: FailureGuard}
 	}
 	out := req.Clone(req.Context())
+	out.Header.Del("X-HTTP-Method")
+	out.Header.Del("X-HTTP-Method-Override")
+	out.Header.Del("X-Method-Override")
 	out.Header.Set("Prefer", `IdType="ImmutableId"`)
 	return t.next.RoundTrip(out)
 }

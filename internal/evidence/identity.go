@@ -32,7 +32,7 @@ func canonicalMessageID(value string) string {
 	return "<" + inside[:at] + "@" + strings.ToLower(inside[at+1:]) + ">"
 }
 
-func identify(ctx context.Context, tx *sql.Tx, item mailsync.Item, text, recorded string) (string, error) {
+func identify(ctx context.Context, tx *sql.Tx, item mailsync.Item, text string, body mailsync.Body, recorded string) (string, error) {
 	messageID := canonicalMessageID(item.InternetMessageID)
 	state := "observed"
 	var key string
@@ -43,7 +43,10 @@ func identify(ctx context.Context, tx *sql.Tx, item mailsync.Item, text, recorde
 		// Retain the canonical ID if one is available for collision review.
 		key = item.ID
 	} else {
-		keyMaterial, _ := json.Marshal([]string{lowerDomain(sender.Address), item.SentAt.UTC().Format(time.RFC3339Nano), strings.TrimSpace(item.Subject), strings.Join(strings.Fields(text), " ")})
+		// Include a digest of the original body so two messages with differing
+		// links or inline content cannot collapse to the same sanitized text.
+		bodyDigest := sha256.Sum256([]byte(body.Content))
+		keyMaterial, _ := json.Marshal([]string{lowerDomain(sender.Address), item.SentAt.UTC().Format(time.RFC3339Nano), strings.TrimSpace(item.Subject), strings.ToLower(body.ContentType), hex.EncodeToString(bodyDigest[:])})
 		hash := sha256.Sum256(keyMaterial)
 		key = hex.EncodeToString(hash[:])
 	}
@@ -79,7 +82,13 @@ func lowerDomain(address string) string {
 	return address[:at] + strings.ToLower(address[at:])
 }
 
-func recordHeaders(ctx context.Context, tx *sql.Tx, revisionID string, headers []mailsync.Header) error {
+type replyHeader struct {
+	name, id string
+	ordinal  int
+}
+
+func replyHeaders(headers []mailsync.Header) []replyHeader {
+	var parsed []replyHeader
 	seen := make(map[string]bool)
 	ordinals := make(map[string]int)
 	for _, h := range headers {
@@ -107,10 +116,27 @@ func recordHeaders(ctx context.Context, tx *sql.Tx, revisionID string, headers [
 				continue
 			}
 			seen[name+"\n"+id] = true
-			if _, err := tx.ExecContext(ctx, `INSERT INTO evidence_reply_headers(revision_id,header,ordinal,message_id) VALUES(?,?,?,?)`, revisionID, name, ordinals[name], id); err != nil {
-				return err
-			}
+			parsed = append(parsed, replyHeader{name, id, ordinals[name]})
 			ordinals[name]++
+		}
+	}
+	return parsed
+}
+
+func recordHeaders(ctx context.Context, tx *sql.Tx, revisionID string, headers []mailsync.Header) error {
+	for _, h := range replyHeaders(headers) {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO evidence_reply_headers(revision_id,header,ordinal,message_id) VALUES(?,?,?,?)`, revisionID, h.name, h.ordinal, h.id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// RecordObservationTx retains reply headers that Graph returned in the metadata page.
+func RecordObservationTx(ctx context.Context, tx *sql.Tx, itemID, fingerprint string, headers []mailsync.Header) error {
+	for _, h := range replyHeaders(headers) {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO evidence_observed_reply_headers(item_id,fingerprint,header,ordinal,message_id,ref) VALUES(?,?,?,?,?,?) ON CONFLICT(item_id,fingerprint,header,message_id) DO NOTHING`, itemID, fingerprint, h.name, h.ordinal, h.id, "header-"+newID()); err != nil {
+			return err
 		}
 	}
 	return nil

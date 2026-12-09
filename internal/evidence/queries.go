@@ -42,9 +42,14 @@ func (s *Service) MailFactsTx(ctx context.Context, tx *sql.Tx, itemID string) (m
 	return item, id, err
 }
 
+type ReplyMatch struct {
+	Item       mailsync.Item
+	EvidenceID string
+}
+
 // ReplyCandidatesTx returns observations backed by literal reply headers in
 // the same mailbox. The caller authorizes and commits any proposed case link.
-func (s *Service) ReplyCandidatesTx(ctx context.Context, tx *sql.Tx, itemID string) ([]mailsync.Item, error) {
+func (s *Service) ReplyCandidatesTx(ctx context.Context, tx *sql.Tx, itemID string) ([]ReplyMatch, error) {
 	item, revision, err := s.MailFactsTx(ctx, tx, itemID)
 	if err != nil {
 		return nil, err
@@ -52,8 +57,8 @@ func (s *Service) ReplyCandidatesTx(ctx context.Context, tx *sql.Tx, itemID stri
 	return s.replyCandidates(ctx, tx, item, revision)
 }
 
-func (s *Service) replyCandidates(ctx context.Context, tx *sql.Tx, item mailsync.Item, revision string) ([]mailsync.Item, error) {
-	out := make([]mailsync.Item, 0)
+func (s *Service) replyCandidates(ctx context.Context, tx *sql.Tx, item mailsync.Item, revision string) ([]ReplyMatch, error) {
+	out := make([]ReplyMatch, 0)
 	if revision == "" {
 		return out, nil
 	}
@@ -70,21 +75,24 @@ func (s *Service) replyCandidates(ctx context.Context, tx *sql.Tx, item mailsync
 	if err != nil {
 		return nil, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT min(m.id) AS reply_id FROM evidence_reply_headers h
-		JOIN evidence_revisions r ON r.id=h.revision_id JOIN mailbox_items m ON m.id=r.item_id AND m.fingerprint=r.fingerprint
-		WHERE m.tenant_id=? AND m.mailbox_id=? AND h.message_id=? AND m.id<>? AND r.logical_email_id<>?
-		GROUP BY r.logical_email_id ORDER BY max(max(m.sent_at,m.received_at)) DESC,reply_id LIMIT 100`, item.Mailbox.TenantID, item.Mailbox.ID, messageID, item.ID, logicalID)
+	rows, err := tx.QueryContext(ctx, `SELECT r.item_id,r.fingerprint,r.id,r.logical_email_id,0 AS origin FROM evidence_reply_headers h
+		JOIN evidence_revisions r ON r.id=h.revision_id WHERE h.message_id=? AND r.item_id<>? AND r.logical_email_id<>?
+		UNION ALL
+		SELECT item_id,fingerprint,ref,'',1 FROM evidence_observed_reply_headers WHERE message_id=? AND item_id<>?
+		ORDER BY origin,1,3`, messageID, item.ID, logicalID, messageID, item.ID)
 	if err != nil {
 		return nil, err
 	}
-	var ids []string
+	type candidate struct{ id, fingerprint, ref, logicalID string }
+	var matches []candidate
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		var c candidate
+		var origin int
+		if err := rows.Scan(&c.id, &c.fingerprint, &c.ref, &c.logicalID, &origin); err != nil {
 			rows.Close()
 			return nil, err
 		}
-		ids = append(ids, id)
+		matches = append(matches, c)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -93,12 +101,30 @@ func (s *Service) replyCandidates(ctx context.Context, tx *sql.Tx, item mailsync
 	if err := rows.Close(); err != nil {
 		return nil, err
 	}
-	for _, id := range ids {
-		reply, err := s.mail.ItemTx(ctx, tx, id)
+	seenItems, seenLogical := make(map[string]bool), make(map[string]bool)
+	for _, c := range matches {
+		if seenItems[c.id] {
+			continue
+		}
+		reply, err := s.mail.ItemTx(ctx, tx, c.id)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, reply)
+		if reply.Mailbox != item.Mailbox || reply.Fingerprint != c.fingerprint || canonicalMessageID(reply.InternetMessageID) == messageID {
+			continue
+		}
+		if !item.SentAt.IsZero() && !reply.SentAt.IsZero() && reply.SentAt.Before(item.SentAt) {
+			continue
+		}
+		seenItems[c.id] = true
+		if c.logicalID != "" && seenLogical[c.logicalID] {
+			continue
+		}
+		seenLogical[c.logicalID] = true
+		out = append(out, ReplyMatch{Item: reply, EvidenceID: c.ref})
+		if len(out) == 100 {
+			break
+		}
 	}
 	return out, nil
 }
@@ -138,9 +164,12 @@ func (s *Service) detail(ctx context.Context, itemID string) (Detail, error) {
 	if err != nil {
 		return Detail{}, err
 	}
-	out.Replies, err = s.replyCandidates(ctx, tx, item, id)
+	matches, err := s.replyCandidates(ctx, tx, item, id)
 	if err != nil {
 		return Detail{}, err
+	}
+	for _, match := range matches {
+		out.Replies = append(out.Replies, match.Item)
 	}
 	out.Status, out.Reason = "available", ""
 	return out, tx.Commit()
@@ -166,7 +195,7 @@ func (s *Service) Revision(ctx context.Context, actor access.Actor, itemID, revi
 func readRevision(ctx context.Context, tx *sql.Tx, itemID, id string) (*Revision, error) {
 	r := &Revision{ID: id, ItemID: itemID, InReplyTo: make([]string, 0), References: make([]string, 0)}
 	var recorded string
-	err := tx.QueryRowContext(ctx, `SELECT fingerprint,body_html,body_text,content_type,sanitizer_version,recorded_at FROM evidence_revisions WHERE id=? AND item_id=?`, id, itemID).Scan(&r.Fingerprint, &r.BodyHTML, &r.BodyText, &r.ContentType, &r.SanitizerVersion, &recorded)
+	err := tx.QueryRowContext(ctx, `SELECT fingerprint,body_html,body_text,content_type,sanitizer_version,recorded_at,subject FROM evidence_revisions WHERE id=? AND item_id=?`, id, itemID).Scan(&r.Fingerprint, &r.BodyHTML, &r.BodyText, &r.ContentType, &r.SanitizerVersion, &recorded, &r.Subject)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, mailsync.ErrNotFound
 	}

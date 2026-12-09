@@ -20,7 +20,7 @@ const miniRegistry = `{"systems":[{"id":"billing","name":"Billing","primary_owne
 func TestAnalyzePersistsBasisAndFailsClosedWithoutLauncher(t *testing.T) {
 	ctx := context.Background()
 	dir := filepath.Join(t.TempDir(), "db")
-	db, err := store.Open(ctx, dir, audit.Schema, registry.Schema, Schema)
+	db, err := store.Open(ctx, dir, audit.Schema, registry.Schema, Schema, CompletionSchema)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +58,7 @@ func TestAnalyzePersistsBasisAndFailsClosedWithoutLauncher(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	reopened, err := store.Open(ctx, dir, audit.Schema, registry.Schema, Schema)
+	reopened, err := store.Open(ctx, dir, audit.Schema, registry.Schema, Schema, CompletionSchema)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,10 +74,10 @@ func TestAnalyzePersistsBasisAndFailsClosedWithoutLauncher(t *testing.T) {
 	}
 }
 
-func TestInterruptedAttemptRemainsVisibleAfterRestart(t *testing.T) {
+func TestFinishedProviderRunIsPublishedAfterRestart(t *testing.T) {
 	ctx := context.Background()
 	dir := filepath.Join(t.TempDir(), "db")
-	db, err := store.Open(ctx, dir, audit.Schema, registry.Schema, Schema)
+	db, err := store.Open(ctx, dir, audit.Schema, registry.Schema, Schema, CompletionSchema)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,32 +97,37 @@ func TestInterruptedAttemptRemainsVisibleAfterRestart(t *testing.T) {
 	if err := s.persistAttempt(ctx, basis.ID, "provider-config", ProbeResult{CLIVersion: "codex-cli 0.172.0"}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	// Force the result/classification transaction to fail after inserting its
-	// provider run. This is the storage state of an interrupted write.
+	// Abort publication after the finished provider response has been stored.
 	if err := db.Write(ctx, func(tx *sql.Tx) error {
-		_, err := tx.Exec(`CREATE TRIGGER test_fail_classification BEFORE INSERT ON decision_classifications BEGIN SELECT RAISE(ABORT, 'test failpoint'); END`)
+		_, err := tx.Exec(`CREATE TEMP TRIGGER test_fail_classification BEFORE INSERT ON decision_classifications BEGIN SELECT RAISE(ABORT, 'test failpoint'); END`)
 		return err
 	}); err != nil {
 		t.Fatal(err)
 	}
 	c := classificationFor(basis, "no_case", Review, "test response")
-	if err := s.finishAttempt(ctx, basis.ID, "provider-config", time.Now(), "completed", processResult{}, c); err == nil {
-		t.Fatal("expected the result transaction failpoint")
+	if err := s.finishAttempt(ctx, basis.ID, "provider-config", time.Now(), "completed", processResult{}, c); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.publishFinished(ctx, basis.ID); err == nil {
+		t.Fatal("expected the publication transaction failpoint")
 	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	s.DB, err = store.Open(ctx, dir, audit.Schema, registry.Schema, Schema)
+	s.DB, err = store.Open(ctx, dir, audit.Schema, registry.Schema, Schema, CompletionSchema)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.DB.Close()
+	if err := s.Recover(ctx, access.System()); err != nil {
+		t.Fatal(err)
+	}
 	c, err = s.Analyze(ctx, access.System(), req)
-	if err != nil || c.Disposition != Deferred || c.BasisID != basis.ID || !strings.Contains(c.Reason, "interrupted") {
-		t.Fatalf("interrupted classification %+v: %v", c, err)
+	if err != nil || c.Disposition != Review || c.BasisID != basis.ID || c.Reason != "test response" {
+		t.Fatalf("recovered classification %+v: %v", c, err)
 	}
 	var attempts, results int
-	if err := s.DB.Read.QueryRow(`SELECT (SELECT count(*) FROM decision_provider_attempts), (SELECT count(*) FROM decision_provider_runs)`).Scan(&attempts, &results); err != nil || attempts != 1 || results != 0 {
+	if err := s.DB.Read.QueryRow(`SELECT (SELECT count(*) FROM decision_provider_attempts), (SELECT count(*) FROM decision_provider_runs)`).Scan(&attempts, &results); err != nil || attempts != 1 || results != 1 {
 		t.Fatalf("persisted attempts %d and results %d: %v", attempts, results, err)
 	}
 }

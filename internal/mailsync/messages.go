@@ -9,7 +9,7 @@ import (
 
 const foldersPath = "/v1.0/me/mailFolders"
 
-const metadataFields = "id,changeKey,subject,from,sender,internetMessageId,webLink,sentDateTime,receivedDateTime,isDraft"
+const metadataFields = "id,changeKey,subject,from,sender,internetMessageId,internetMessageHeaders,webLink,sentDateTime,receivedDateTime,isDraft"
 
 type graphMessage struct {
 	ID                string       `json:"id"`

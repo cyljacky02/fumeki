@@ -84,15 +84,19 @@ func Import(ctx context.Context, db *store.DB, actor access.Actor, input io.Read
 	if len(payload.Systems) == 0 {
 		return Revision{}, fmt.Errorf("%w: systems must contain at least one system", ErrInvalidImport)
 	}
-	if err := normalize(payload.Systems); err != nil {
-		return Revision{}, err
-	}
-	systems, err := json.Marshal(payload.Systems)
-	if err != nil {
-		return Revision{}, err
-	}
 	revision := Revision{ImportedAt: time.Now().UTC().Format(time.RFC3339Nano), Systems: payload.Systems}
 	err = db.Write(ctx, func(tx *sql.Tx) error {
+		previous, err := scan(tx.QueryRowContext(ctx, latest))
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if err := normalize(revision.Systems, previous.Systems); err != nil {
+			return err
+		}
+		systems, err := json.Marshal(revision.Systems)
+		if err != nil {
+			return err
+		}
 		return tx.QueryRowContext(ctx, `INSERT INTO registry_revisions (imported_at, systems_json) VALUES (?, ?) RETURNING id`, revision.ImportedAt, systems).Scan(&revision.ID)
 	})
 	if err != nil {
@@ -140,14 +144,23 @@ func scan(row *sql.Row) (Revision, error) {
 	return r, nil
 }
 
-func normalize(systems []System) error {
+func normalize(systems, previous []System) error {
+	priorSystems := make(map[string]string)
+	priorOwners := make(map[string]string)
+	for _, s := range previous {
+		priorSystems[normalizedName(s.Name)] = s.ID
+		priorOwners[normalizedName(s.PrimaryOwner.Name)] = s.PrimaryOwner.ID
+		for _, owner := range s.AlternateOwners {
+			priorOwners[normalizedName(owner.Name)] = owner.ID
+		}
+	}
 	systemIDs := make(map[string]bool)
 	systemNames := make(map[string]bool)
 	ownerNames := make(map[string]string)
 	ownerIDs := make(map[string]string)
 	for i := range systems {
 		s := &systems[i]
-		if err := identifier("sys", &s.ID, &s.Name); err != nil {
+		if err := identifier("sys", &s.ID, &s.Name, priorSystems); err != nil {
 			return fmt.Errorf("system %d: %w", i+1, err)
 		}
 		name := normalizedName(s.Name)
@@ -167,7 +180,7 @@ func normalize(systems []System) error {
 			owners = append(owners, &s.AlternateOwners[j])
 		}
 		for _, owner := range owners {
-			if err := identifier("owner", &owner.ID, &owner.Name); err != nil {
+			if err := identifier("owner", &owner.ID, &owner.Name, priorOwners); err != nil {
 				return fmt.Errorf("owner for system %d: %w", i+1, err)
 			}
 			name := normalizedName(owner.Name)
@@ -182,13 +195,20 @@ func normalize(systems []System) error {
 
 var validID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$`)
 
-func identifier(prefix string, id, name *string) error {
+func identifier(prefix string, id, name *string, previous map[string]string) error {
 	*name = strings.TrimSpace(*name)
 	if *name == "" {
 		return fmt.Errorf("%w: missing %s name", ErrInvalidImport, prefix)
 	}
+	key := normalizedName(*name)
+	if prior := previous[key]; prior != "" {
+		if *id != "" && *id != prior {
+			return fmt.Errorf("%w: %s ID conflicts with previous revision", ErrInvalidImport, prefix)
+		}
+		*id = prior
+	}
 	if *id == "" {
-		hash := sha256.Sum256([]byte(normalizedName(*name)))
+		hash := sha256.Sum256([]byte(key))
 		*id = fmt.Sprintf("%s-%x", prefix, hash[:16])
 	}
 	if !validID.MatchString(*id) {

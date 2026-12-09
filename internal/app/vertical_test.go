@@ -32,11 +32,11 @@ func TestScopedMailCaseRestart(t *testing.T) {
 		var raw string
 		switch req.URL.Path {
 		case "/v1.0/me/mailFolders/inbox/messages":
-			raw = fmt.Sprintf(`{"value":[{"id":"Parent","changeKey":"p1","subject":"Settle order","from":{"emailAddress":{"address":"requester@example.invalid"}},"internetMessageId":"<parent@example.invalid>","receivedDateTime":%q,"sentDateTime":%q},{"id":"Reply","changeKey":"r1","subject":"Order update","from":{"emailAddress":{"address":"responder@example.invalid"}},"internetMessageId":"<reply@example.invalid>","receivedDateTime":%q,"sentDateTime":%q}]}`, itemTime, itemTime, itemTime, itemTime)
+			raw = fmt.Sprintf(`{"value":[{"id":"Parent","changeKey":"p1","subject":"Settle order","from":{"emailAddress":{"address":"requester@example.invalid"}},"internetMessageId":"<parent@example.invalid>","receivedDateTime":%q,"sentDateTime":%q},{"id":"Reply","changeKey":"r1","subject":"Order update","internetMessageHeaders":[{"name":"In-Reply-To","value":"<parent@example.invalid>"}],"from":{"emailAddress":{"address":"responder@example.invalid"}},"internetMessageId":"<reply@example.invalid>","receivedDateTime":%q,"sentDateTime":%q}]}`, itemTime, itemTime, itemTime, itemTime)
 		case "/v1.0/me/mailFolders/inbox/messages/Parent":
 			raw = `{"id":"Parent","changeKey":"p1","body":{"contentType":"html","content":"<p>Please settle order</p><img src='https://tracker.invalid/pixel' />"}}`
 		case "/v1.0/me/mailFolders/inbox/messages/Reply":
-			raw = `{"id":"Reply","changeKey":"r1","body":{"contentType":"text","content":"I checked this order"},"internetMessageHeaders":[{"name":"In-Reply-To","value":"<parent@example.invalid>"}]}`
+			return &http.Response{StatusCode: 403, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{}`))}, nil
 		default:
 			t.Errorf("unexpected endpoint %s", req.URL.Path)
 			return &http.Response{StatusCode: 404, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{}`))}, nil
@@ -82,12 +82,7 @@ func TestScopedMailCaseRestart(t *testing.T) {
 	var detail evidence.Detail
 	await(t, func() bool {
 		api.call("GET", "/mail/"+primary, "", 200, &detail)
-		if detail.Revision == nil {
-			return false
-		}
-		var replyDetail evidence.Detail
-		api.call("GET", "/mail/"+reply, "", 200, &replyDetail)
-		return replyDetail.Revision != nil
+		return detail.Revision != nil
 	})
 	if !strings.Contains(detail.Revision.BodyText, "Please settle order") || strings.Contains(detail.Revision.BodyHTML, "tracker.invalid") {
 		t.Fatalf("unexpected sanitized evidence: %+v", detail.Revision)
@@ -106,6 +101,17 @@ func TestScopedMailCaseRestart(t *testing.T) {
 	}
 	link := fmt.Sprintf(`{"kind":"confirm_reply","idempotency_key":"link-reply","mail_id":%q,"case_id":%q,"reason":"reply addresses settlement"}`, reply, receipt.CaseID)
 	api.call("POST", "/cases/commit", link, 200, nil)
+	api.call("POST", "/scope", `{"folder_ids":["sentitems"],"days":7}`, 201, nil)
+	var classifications []decision.Classification
+	await(t, func() bool {
+		api.call("GET", "/proposals", "", 200, &classifications)
+		return len(classifications) == 2
+	})
+	for _, record := range classifications {
+		if record.Kind != "excluded" || record.Reason != "outside_folders" {
+			t.Fatalf("missing scope exclusion reason: %+v", record)
+		}
+	}
 	stop()
 	<-workers
 	stop = nil

@@ -136,6 +136,42 @@ func projectCandidate(item *Item, scope Scope, now time.Time) {
 	item.Candidate, item.Reason = true, ""
 }
 
+func (s *Service) enqueueScopeExclusions(ctx context.Context, tx *sql.Tx, scope Scope, at time.Time) error {
+	if s.enqueue == nil {
+		return nil
+	}
+	// Rows excluded at intake already have their own Classification Records.
+	rows, err := tx.QueryContext(ctx, itemSelect+` WHERE m.candidate=1 AND m.tenant_id=? AND m.mailbox_id=?`, scope.mailbox.TenantID, scope.mailbox.ID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	type exclusion struct{ id, fingerprint, reason string }
+	var excluded []exclusion
+	for rows.Next() {
+		item, err := scanItem(rows)
+		if err != nil {
+			return err
+		}
+		projectCandidate(&item, scope, at)
+		if !item.Candidate {
+			excluded = append(excluded, exclusion{item.ID, item.Fingerprint, item.Reason})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, item := range excluded {
+		if err := s.enqueue(ctx, tx, item.id, item.fingerprint, item.reason, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func observedFolders(item Item, scope Scope) []string {
 	var folders []string
 	for _, observed := range item.FolderIDs {

@@ -12,6 +12,7 @@ import (
 	"github.com/cyljacky02/fumeki/internal/access"
 	"github.com/cyljacky02/fumeki/internal/audit"
 	"github.com/cyljacky02/fumeki/internal/cases"
+	"github.com/cyljacky02/fumeki/internal/decision"
 	"github.com/cyljacky02/fumeki/internal/evidence"
 	"github.com/cyljacky02/fumeki/internal/jobs"
 	"github.com/cyljacky02/fumeki/internal/mailsync"
@@ -54,6 +55,9 @@ func (a *App) Routes(server *web.Server) {
 	query(server, "GET /api/v1/mail/{id}", func(r *http.Request, actor access.Actor) (evidence.Detail, error) {
 		return a.Evidence.Detail(r.Context(), actor, r.PathValue("id"))
 	})
+	query(server, "GET /api/v1/mail/{id}/revisions/{revision}", func(r *http.Request, actor access.Actor) (*evidence.Revision, error) {
+		return a.Evidence.Revision(r.Context(), actor, r.PathValue("id"), r.PathValue("revision"))
+	})
 	server.Route("POST /api/v1/mail/{id}/body", func(w http.ResponseWriter, r *http.Request, actor access.Actor) error {
 		result, err := a.Evidence.Fetch(r.Context(), actor, r.PathValue("id"))
 		return respond(w, http.StatusOK, result, err)
@@ -68,6 +72,13 @@ func (a *App) Routes(server *web.Server) {
 		}
 		return result, err
 	})
+	query(server, "GET /api/v1/registry/{revision}", func(r *http.Request, actor access.Actor) (registry.Revision, error) {
+		id, err := strconv.ParseInt(r.PathValue("revision"), 10, 64)
+		if err != nil || id < 1 {
+			return registry.Revision{}, web.Problem(http.StatusBadRequest, "invalid Registry revision")
+		}
+		return registry.Get(r.Context(), a.DB, actor, id)
+	})
 	server.Route("POST /api/v1/registry", func(w http.ResponseWriter, r *http.Request, actor access.Actor) error {
 		var body json.RawMessage
 		if err := web.Decode(w, r, &body); err != nil {
@@ -79,6 +90,22 @@ func (a *App) Routes(server *web.Server) {
 	server.Route("GET /api/v1/proposals", func(w http.ResponseWriter, r *http.Request, actor access.Actor) error {
 		result, err := a.Decision.List(r.Context(), actor, r.URL.Query().Get("mail_id"))
 		return respond(w, http.StatusOK, result, err)
+	})
+	query(server, "GET /api/v1/proposals/{basis}", func(r *http.Request, actor access.Actor) (decision.Basis, error) {
+		ctx, basisID := r.Context(), r.PathValue("basis")
+		if err := access.Check(ctx, a.DB, actor, "read", access.Resource{ID: basisID, Scope: "mailbox"}, true); err != nil {
+			return decision.Basis{}, err
+		}
+		tx, err := a.DB.Read.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			return decision.Basis{}, err
+		}
+		defer tx.Rollback()
+		basis, err := decision.GetBasisTx(ctx, tx, actor, basisID)
+		if err != nil {
+			return decision.Basis{}, err
+		}
+		return basis, tx.Commit()
 	})
 	query(server, "GET /api/v1/cases", func(r *http.Request, actor access.Actor) ([]cases.Case, error) {
 		return a.Cases.List(r.Context(), actor)
@@ -158,7 +185,7 @@ func respond(w http.ResponseWriter, status int, value any, err error) error {
 		return web.Problem(http.StatusBadRequest, "invalid System Registry import: check system names, owner names and stable IDs")
 	case errors.Is(err, cases.ErrNotFound), errors.Is(err, mailsync.ErrNotFound):
 		return web.Problem(http.StatusNotFound, "record not found")
-	case errors.Is(err, cases.ErrConflict), errors.Is(err, cases.ErrAuthority), errors.Is(err, cases.ErrIdempotency), errors.Is(err, mailsync.ErrNoScope), errors.Is(err, evidence.ErrStale), errors.Is(err, ErrOutOfScope), errors.Is(err, ErrRegistryRequired):
+	case errors.Is(err, cases.ErrConflict), errors.Is(err, cases.ErrAuthority), errors.Is(err, cases.ErrIdempotency), errors.Is(err, mailsync.ErrNoScope), errors.Is(err, evidence.ErrStale), errors.Is(err, ErrOutOfScope), errors.Is(err, mailsync.ErrOutOfScope), errors.Is(err, mailsync.ErrMailboxChanged), errors.Is(err, mailsync.ErrStaleItem), errors.Is(err, ErrRegistryRequired):
 		return web.Problem(http.StatusConflict, err.Error())
 	case errors.Is(err, cases.ErrUnavailable):
 		return web.Problem(http.StatusServiceUnavailable, err.Error())

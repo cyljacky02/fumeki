@@ -46,6 +46,7 @@ type Mail struct {
 	OutlookURL       string    `json:"outlook_url"`
 	EventTime        time.Time `json:"event_time"`
 	EvidenceRevision string    `json:"evidence_revision"`
+	OutsideScope     bool      `json:"-"`
 }
 
 type Registry struct {
@@ -99,6 +100,7 @@ const (
 	AspectLinks            Aspect = "links"
 	AspectEvidenceRevision Aspect = "evidence_revision"
 	AspectRegistryRevision Aspect = "registry_revision"
+	AspectObservationScope Aspect = "observation_scope"
 )
 
 const (

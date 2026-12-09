@@ -10,10 +10,23 @@ import (
 	"github.com/cyljacky02/fumeki/internal/store"
 )
 
+// CompletionSchema journals the validated provider outcome before publishing
+// it to the Review queue. A restart can resume publication without re-calling Codex.
+const CompletionSchema = `
+CREATE TABLE decision_finished_classifications (
+ basis_id TEXT PRIMARY KEY NOT NULL REFERENCES decision_bases(id),
+ kind TEXT NOT NULL, disposition TEXT NOT NULL, reason TEXT NOT NULL,
+ issues_json TEXT NOT NULL CHECK(json_valid(issues_json)), recorded_at TEXT NOT NULL
+);
+CREATE TRIGGER decision_finished_no_update BEFORE UPDATE ON decision_finished_classifications
+BEGIN SELECT RAISE(ABORT, 'provider outcome is immutable'); END;
+CREATE TRIGGER decision_finished_no_delete BEFORE DELETE ON decision_finished_classifications
+BEGIN SELECT RAISE(ABORT, 'provider outcome is immutable'); END;
+`
+
 // Schema owns Decision Basis, Classification Records and provider provenance.
-// An attempt and its result are separate append-only facts. The result and
-// classification commit together. A process crash leaves a visible unresolved
-// attempt and the same idempotency key will never send a second request.
+// An attempt and its result are separate append-only facts. A crash before
+// the result is journaled leaves a visible unresolved attempt.
 const Schema = `
 CREATE TABLE decision_candidate_views (
  id TEXT PRIMARY KEY NOT NULL,

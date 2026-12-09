@@ -27,7 +27,7 @@ var (
 
 // EnqueueFunc receives each observed item's current fingerprint. An empty
 // exclusion identifies candidates for evidence fetch; other values are reason codes.
-type EnqueueFunc func(ctx context.Context, tx *sql.Tx, itemID, fingerprint, exclusion string) error
+type EnqueueFunc func(ctx context.Context, tx *sql.Tx, itemID, fingerprint, exclusion string, headers []Header) error
 
 type EnqueueIntakeFunc func(ctx context.Context, tx *sql.Tx, roundID string) error
 
@@ -168,7 +168,10 @@ func (s *Service) SetScope(ctx context.Context, actor access.Actor, in ScopeInpu
 		_, err = tx.ExecContext(ctx, `INSERT INTO mail_intake_events(round_id,state,reason,recorded_at)
 			SELECT r.id,'superseded','scope_changed',? FROM mail_intake_rounds r WHERE r.scope_id<>? AND
 			(SELECT state FROM mail_intake_events WHERE round_id=r.id ORDER BY seq DESC LIMIT 1) IN ('queued','running','retry_wait')`, timestamp(result.RecordedAt), result.ID)
-		return err
+		if err != nil {
+			return err
+		}
+		return s.enqueueScopeExclusions(ctx, tx, result, result.RecordedAt)
 	})
 	return result, err
 }

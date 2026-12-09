@@ -144,6 +144,10 @@ func (s *Service) checkInputs(ctx context.Context, tx *sql.Tx, m *mutation, mail
 	}
 	if p := m.proposal; p != nil {
 		var differences []Difference
+		if mail.OutsideScope {
+			inScope, outOfScope := "in_scope", "outside_scope"
+			differences = append(differences, Difference{Aspect: AspectObservationScope, ExpectedID: &inScope, ActualID: &outOfScope})
+		}
 		if p.EvidenceRevision != mail.EvidenceRevision {
 			differences = append(differences, Difference{Aspect: AspectEvidenceRevision, ExpectedID: &p.EvidenceRevision, ActualID: &mail.EvidenceRevision})
 		}

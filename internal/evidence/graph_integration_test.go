@@ -81,13 +81,13 @@ func (g *graphFixture) metadata(id, messageID string) map[string]any {
 
 func TestTARGETEDPageAtomicityEvidenceAndScope(t *testing.T) {
 	ctx := t.Context()
-	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "mailops"), audit.Schema, jobs.Schema, mailsync.Schema, evidence.Schema)
+	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "mailops"), audit.Schema, jobs.Schema, mailsync.Schema, evidence.Schema, evidence.SubjectSchema, evidence.HeaderSchema)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
 	graph := &graphFixture{t: t, mailbox: "operator", mailDate: time.Now().UTC().Add(-time.Hour).Truncate(time.Second).Add(123456789 * time.Nanosecond)}
-	mail := mailsync.New(db, mailsync.NewGraph(graph, graph), func(ctx context.Context, tx *sql.Tx, id, fingerprint, exclusion string) error {
+	mail := mailsync.New(db, mailsync.NewGraph(graph, graph), func(ctx context.Context, tx *sql.Tx, id, fingerprint, exclusion string, _ []mailsync.Header) error {
 		kind := "evidence"
 		if exclusion != "" {
 			kind = "exclude"

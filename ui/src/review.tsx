@@ -2,22 +2,34 @@ import { useState } from 'react'
 import { list, mailPath } from './api'
 import type { Evidence, MailItem, Proposal, Registry } from './api'
 import { CaseForm, registryNames, useRegistry } from './case-form'
-import { MailEvidence } from './mail'
 import { Card, Empty, Failure, Notice, PageHeading, Tag, labelFor, useQuery } from './shared'
+
+type Basis = { evidence_revisions?: string[] | null; registry_revision: number }
+type CitedRevision = { subject?: string | null; body_text: string }
 
 function ProposalDetail({ proposal, csrf, registry, reload }: { proposal: Proposal; csrf: string; registry?: Registry; reload: () => void }) {
   const mailID = proposal.mail_id || proposal.mailbox_id
-  const evidence = useQuery<Evidence>(mailID ? mailPath(mailID) : null)
-  const names = registryNames(registry)
+  const basis = useQuery<Basis>(`/proposals/${encodeURIComponent(proposal.basis_id)}`)
+  const current = useQuery<Evidence>(mailID ? mailPath(mailID) : null)
+  const revision = list(basis.data?.evidence_revisions)[0]
+  const historical = useQuery<CitedRevision>(mailID && revision ? `${mailPath(mailID)}/revisions/${encodeURIComponent(revision)}` : null)
+  const registryAtDecision = useQuery<Registry>(basis.data?.registry_revision ? `/registry/${basis.data.registry_revision}` : null)
+  const names = registryNames(registryAtDecision.data)
+  const evidenceChanged = Boolean(revision && current.data && revision !== current.data.revision?.id)
+  const registryChanged = Boolean(basis.data?.registry_revision && registry && basis.data.registry_revision !== registry.id)
+  const outsideScope = current.data?.item.candidate === false
+  const stale = evidenceChanged || registryChanged || outsideScope
   const [created, setCreated] = useState<Record<number, string>>({})
   return <>
     <a className="back" href="#/review">← Review Queue</a>
-    <PageHeading eyebrow="Classification Record" title={evidence.data?.item.subject || 'Review proposal'} description="Compare each proposed issue with the email before creating a Mail Case." />
+    <PageHeading eyebrow="Classification Record" title={historical.data?.subject || 'Review proposal'} description="Compare each proposed issue with the cited email before creating a Mail Case." />
+    {stale && <Notice tone="warning">This proposal is stale. {evidenceChanged && 'The evidence revision changed. '}{registryChanged && 'The System Registry changed. '}{outsideScope && 'The email is outside the current observation scope.'}</Notice>}
     <div className="grid review-grid">
-      <Card title="Email evidence" action={mailID && <a href={`#/mail/${encodeURIComponent(mailID)}`}>Open Mail Inbox item</a>}>
-        {evidence.loading && <Notice>Loading the proposed email…</Notice>}
-        <Failure error={evidence.error} retry={evidence.reload} />
-        {evidence.data ? <MailEvidence data={evidence.data} /> : !evidence.loading && !evidence.error && <Empty>No linked email is available.</Empty>}
+      <Card title="Evidence at decision time" action={mailID && <a href={`#/mail/${encodeURIComponent(mailID)}`}>Open Mail Inbox item</a>}>
+        {(basis.loading || historical.loading) && <Notice>Loading cited evidence…</Notice>}
+        <Failure error={basis.error} retry={basis.reload} />
+        <Failure error={historical.error} retry={historical.reload} />
+        {historical.data ? <pre className="mail-body">{historical.data.body_text}</pre> : !basis.loading && !revision && <Empty>This record has no cited email body.</Empty>}
       </Card>
       <Card title="Proposed issues" action={<Tag tone={proposal.disposition === 'deferred' ? 'warning' : 'blue'}>{labelFor(proposal.disposition)}</Tag>}>
         <p><strong>{labelFor(proposal.kind)}</strong></p>
@@ -32,7 +44,7 @@ function ProposalDetail({ proposal, csrf, registry, reload }: { proposal: Propos
             <div><dt>Cited evidence revisions</dt><dd>{list(issue.evidence_ids).map(id => <code key={id}>{id}{' '}</code>)}</dd></div>
           </dl>
           {created[issue.slot] ? <Notice tone="good">Mail Case created. <a href={`#/cases/${encodeURIComponent(created[issue.slot])}`}>Open Mail Case</a></Notice>
-            : proposal.disposition === 'review' && mailID && <CaseForm csrf={csrf} mailID={mailID} proposal={{ id: issue.proposal_id || `${proposal.basis_id}/${issue.slot}`, issue }} registry={registry} onSaved={id => setCreated(previous => ({ ...previous, [issue.slot]: id }))} refresh={() => { evidence.reload(); reload() }} />}
+            : proposal.disposition === 'review' && !stale && mailID && historical.data && registryAtDecision.data && <CaseForm csrf={csrf} mailID={mailID} proposal={{ id: issue.proposal_id || `${proposal.basis_id}/${issue.slot}`, issue }} registry={registry} onSaved={id => setCreated(previous => ({ ...previous, [issue.slot]: id }))} refresh={() => { current.reload(); reload() }} />}
         </article>)}
       </Card>
     </div>

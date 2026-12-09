@@ -36,6 +36,7 @@ type Revision struct {
 	Fingerprint      string    `json:"fingerprint"`
 	BodyHTML         string    `json:"body_html"`
 	BodyText         string    `json:"body_text"`
+	Subject          *string   `json:"subject"`
 	InReplyTo        []string  `json:"in_reply_to"`
 	References       []string  `json:"references"`
 	ContentType      string    `json:"content_type"`
@@ -125,12 +126,12 @@ func (s *Service) process(ctx context.Context, actor access.Actor, action access
 			return err
 		}
 		now := time.Now().UTC().Format(time.RFC3339Nano)
-		logicalID, err := identify(ctx, tx, item, text, now)
+		logicalID, err := identify(ctx, tx, item, text, body, now)
 		if err != nil {
 			return err
 		}
 		id := newID()
-		if _, err := tx.ExecContext(ctx, `INSERT INTO evidence_revisions(id,item_id,logical_email_id,fingerprint,body_html,body_text,content_type,sanitizer_version,recorded_at) VALUES(?,?,?,?,?,?,?,?,?)`, id, item.ID, logicalID, item.Fingerprint, html, text, body.ContentType, SanitizerVersion, now); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO evidence_revisions(id,item_id,logical_email_id,fingerprint,body_html,body_text,content_type,sanitizer_version,recorded_at,subject) VALUES(?,?,?,?,?,?,?,?,?,?)`, id, item.ID, logicalID, item.Fingerprint, html, text, body.ContentType, SanitizerVersion, now, item.Subject); err != nil {
 			return err
 		}
 		if err := recordHeaders(ctx, tx, id, body.Headers); err != nil {

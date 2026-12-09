@@ -38,13 +38,13 @@ type RunnerConfig struct {
 }
 
 type ProbeResult struct {
-	Status     string `json:"status"`
-	Reason     string `json:"reason"`
-	Mechanism  string `json:"mechanism"`
+	Status       string `json:"status"`
+	Reason       string `json:"reason"`
+	Mechanism    string `json:"mechanism"`
 	CLIVersion   string `json:"cli_version,omitempty"`
 	CLIAvailable bool   `json:"cli_available"`
-	Isolation  bool   `json:"isolation"`
-	SignedIn   bool   `json:"signed_in"`
+	Isolation    bool   `json:"isolation"`
+	SignedIn     bool   `json:"signed_in"`
 }
 
 type runEnvironment struct {

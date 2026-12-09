@@ -62,6 +62,9 @@ func (s Service) Analyze(ctx context.Context, actor access.Actor, req Request) (
 	if err != nil {
 		return Classification{}, err
 	}
+	if err := s.publishFinished(ctx, basis.ID); err != nil {
+		return Classification{}, err
+	}
 	if c, err := s.classification(ctx, basis.ID); !errors.Is(err, sql.ErrNoRows) {
 		return c, err
 	}
@@ -145,11 +148,14 @@ func (s Service) Analyze(ctx context.Context, actor access.Actor, req Request) (
 		status, record = finishAnalysis(basis, view, r)
 	}
 
-	// Persist diagnostics and Classification together even after the request
-	// deadline. A bounded independent write cannot leave a partial result.
+	// Journal the result first, then make it visible in the Review queue. A
+	// restart can finish publication without making another provider call.
 	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if err := s.finishAttempt(persistCtx, basis.ID, configHash, started, status, r, record); err != nil {
+		return Classification{}, err
+	}
+	if err := s.publishFinished(persistCtx, basis.ID); err != nil {
 		return Classification{}, err
 	}
 	return record, nil
@@ -360,7 +366,30 @@ func (s Service) finishAttempt(ctx context.Context, basisID, configHash string, 
 		if err != nil {
 			return err
 		}
-		return insertClassification(ctx, tx, result)
+		issues, err := json.Marshal(result.Issues)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO decision_finished_classifications VALUES (?,?,?,?,?,?)`,
+			result.BasisID, result.Kind, result.Disposition, result.Reason, issues, timestamp(time.Now()))
+		return err
+	})
+}
+
+func (s Service) Recover(ctx context.Context, actor access.Actor) error {
+	if err := access.Check(ctx, s.DB, actor, "work", mailboxResource("decision-recovery"), false); err != nil {
+		return err
+	}
+	return s.publishFinished(ctx, "")
+}
+
+func (s Service) publishFinished(ctx context.Context, basisID string) error {
+	return s.DB.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO decision_classifications
+			SELECT f.* FROM decision_finished_classifications f
+			WHERE (? = '' OR f.basis_id = ?) AND NOT EXISTS
+			(SELECT 1 FROM decision_classifications c WHERE c.basis_id = f.basis_id)`, basisID, basisID)
+		return err
 	})
 }
 

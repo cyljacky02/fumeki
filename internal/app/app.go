@@ -25,7 +25,7 @@ import (
 )
 
 func Open(ctx context.Context, dir string) (*store.DB, error) {
-	return store.Open(ctx, dir, audit.Schema, jobs.Schema, mailsync.Schema, evidence.Schema, registry.Schema, decision.Schema, cases.Schema)
+	return store.Open(ctx, dir, audit.Schema, jobs.Schema, mailsync.Schema, evidence.Schema, registry.Schema, decision.Schema, cases.Schema, evidence.SubjectSchema, decision.CompletionSchema, evidence.HeaderSchema)
 }
 
 type App struct {
@@ -40,7 +40,10 @@ type App struct {
 
 func New(db *store.DB, graph *mailsync.Graph, auth *mailsync.DeviceAuth, runner decision.RunnerConfig, build string) *App {
 	app := &App{DB: db, GraphAuth: auth, Build: build}
-	app.Mail = mailsync.New(db, graph, func(ctx context.Context, tx *sql.Tx, itemID, fingerprint, exclusion string) error {
+	app.Mail = mailsync.New(db, graph, func(ctx context.Context, tx *sql.Tx, itemID, fingerprint, exclusion string, headers []mailsync.Header) error {
+		if err := evidence.RecordObservationTx(ctx, tx, itemID, fingerprint, headers); err != nil {
+			return err
+		}
 		if exclusion != "" {
 			return jobs.Enqueue(ctx, tx, "exclude", itemID+":"+fingerprint+":"+exclusion, exclusionJob{ItemID: itemID, Reason: exclusion}, 20)
 		}
@@ -60,10 +63,10 @@ func (a *App) loadDecisionEvidence(ctx context.Context, actor access.Actor, logi
 	if err != nil {
 		return nil, err
 	}
-	if !detail.Item.Candidate || detail.LogicalEmailID != logicalID || detail.Revision == nil {
+	if !detail.Item.Candidate || detail.LogicalEmailID != logicalID || detail.Revision == nil || detail.Revision.Subject == nil {
 		return nil, nil
 	}
-	return []decision.Evidence{{RevisionID: detail.Revision.ID, Subject: detail.Item.Subject, Text: detail.Revision.BodyText}}, nil
+	return []decision.Evidence{{RevisionID: detail.Revision.ID, Subject: *detail.Revision.Subject, Text: detail.Revision.BodyText}}, nil
 }
 
 func caseMailFrom(item mailsync.Item, revision string) cases.Mail {
@@ -71,7 +74,7 @@ func caseMailFrom(item mailsync.Item, revision string) cases.Mail {
 	if event.IsZero() {
 		event = item.ReceivedAt
 	}
-	return cases.Mail{ID: item.ID, Subject: item.Subject, Sender: item.Sender, OutlookURL: item.WebLink, EventTime: event, EvidenceRevision: revision}
+	return cases.Mail{ID: item.ID, Subject: item.Subject, Sender: item.Sender, OutlookURL: item.WebLink, EventTime: event, EvidenceRevision: revision, OutsideScope: !item.Candidate}
 }
 
 func (a *App) caseMail(ctx context.Context, tx *sql.Tx, id string) (cases.Mail, error) {
@@ -85,8 +88,8 @@ func (a *App) caseReplies(ctx context.Context, tx *sql.Tx, id string) ([]cases.M
 		return nil, err
 	}
 	result := make([]cases.Mail, 0, len(items))
-	for _, item := range items {
-		result = append(result, caseMailFrom(item, ""))
+	for _, match := range items {
+		result = append(result, caseMailFrom(match.Item, match.EvidenceID))
 	}
 	return result, nil
 }
@@ -142,6 +145,9 @@ func caseProposal(ctx context.Context, tx *sql.Tx, id string) (cases.Proposal, e
 }
 
 func (a *App) Workers(ctx context.Context) error {
+	if err := a.Decision.Recover(ctx, access.System()); err != nil {
+		return err
+	}
 	if err := jobs.Recover(ctx, a.DB); err != nil {
 		return err
 	}
@@ -257,7 +263,15 @@ func (a *App) runAnalysis(ctx context.Context, job jobs.Job) error {
 	if err != nil || revision.ID != input.RegistryRevision {
 		return errors.New("System Registry changed; request a new analysis")
 	}
-	outcome, err := a.Decision.Analyze(ctx, actor, decision.Request{LogicalEmailID: detail.LogicalEmailID, MailboxID: input.ItemID, IdempotencyKey: fmt.Sprintf("%s:%d", job.Key, job.RetryGeneration)})
+	var outcome decision.Classification
+	err = a.Mail.WithCandidate(ctx, actor, input.ItemID, input.Fingerprint, func(_ mailsync.Item) error {
+		var runErr error
+		outcome, runErr = a.Decision.Analyze(ctx, actor, decision.Request{
+			LogicalEmailID: detail.LogicalEmailID, MailboxID: input.ItemID,
+			IdempotencyKey: fmt.Sprintf("%s:%d", job.Key, job.RetryGeneration),
+		})
+		return runErr
+	})
 	if err != nil {
 		return workerError(err, "analysis failed; check Doctor and the Review queue")
 	}
@@ -278,7 +292,7 @@ func workerError(err error, fallback string) error {
 		}
 		return failure
 	}
-	if errors.Is(err, mailsync.ErrNoScope) || errors.Is(err, mailsync.ErrInvalidScope) {
+	if errors.Is(err, mailsync.ErrNoScope) || errors.Is(err, mailsync.ErrInvalidScope) || errors.Is(err, mailsync.ErrMailboxChanged) || errors.Is(err, mailsync.ErrOutOfScope) || errors.Is(err, mailsync.ErrStaleItem) {
 		return err
 	}
 	return errors.New(fallback)
@@ -325,6 +339,9 @@ func (a *App) Doctor(ctx context.Context, actor access.Actor) (Diagnosis, error)
 	result.Versions.Registry = rev.ID
 	if a.GraphAuth != nil {
 		status, err := a.GraphAuth.Status(ctx)
+		if err == nil && status.SignedIn {
+			err = a.Mail.CheckMailbox(ctx, actor)
+		}
 		if err != nil {
 			result.Graph.Reason = workerError(err, "Graph authentication unavailable").Error()
 		} else {

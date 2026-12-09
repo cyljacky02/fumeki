@@ -39,6 +39,15 @@ Stop `serve` before running `setup`. Use your tenant-approved Entra public clien
 
 For Codex, provision a distinct, non-root local runner account with a private, dedicated `CODEX_HOME`. Install Codex in a location executable by that account, sign in to Codex normally as that account, and configure an administrator-approved non-interactive launcher. `setup` accepts `-codex-path`, `-codex-home`, `-runner-user`, and `-runner-uid`. The app uses `/usr/bin/sudo -n -u` for that launcher. Run `doctor` to verify credentials and the isolation canary before analyzing real mail. Analysis stays blocked if the runner cannot demonstrate isolation. Obtain applicable authorization for the real mail you select for Codex.
 
+Your own Codex sign-in (`~/.codex`) is never used by MailOps: it is one of the paths the runner must be unable to read. The isolation canary also requires that the runner cannot read or search your whole OS home, your per-user `TMPDIR`, or the MailOps data directory. Requirements for the runner, all of which need an administrator:
+
+- **Account:** a standard, non-admin account whose primary group is not your group. New macOS users join `staff`, and macOS homes are `drwxr-x---` for `staff`, so a runner in `staff` can traverse your home and Doctor reports BLOCKED. Check with `sudo -u <runner> /bin/ls ~<you>`, which must fail with `Permission denied`.
+- **Codex CLI:** installed outside your home, for example under the runner's home or `/usr/local`. The default `codex` on your `PATH` usually resolves into `~/.codex/packages` and is rejected.
+- **`CODEX_HOME`:** a directory owned by the runner with mode `0700`, outside both your home and the MailOps data directory. Sign in as the runner with file-based credentials: `sudo -u <runner> /usr/bin/env HOME=<codex-home> CODEX_HOME=<codex-home> <codex-path> -c 'cli_auth_credentials_store="file"' login --device-auth`.
+- **Launcher:** a sudoers rule that lets your account run `/usr/bin/env` as the runner without a password, for example `<you> ALL=(<runner>) NOPASSWD: /usr/bin/env`. MailOps starts the launcher in its own session, without your terminal, so sudo's default `use_pty` should not apply. If Doctor still reports `launcher could not prove runner identity, data isolation and process group`, add `Defaults!/usr/bin/env !use_pty` for that rule.
+
+Analysis disables Codex apps, plugins, browser and computer use, and hooks, and rejects any tool event in the output. The Codex deny-root permission-profile fallback stays disabled (Doctor reports `fallback: disabled`).
+
 From Setup & Doctor, run bounded intake and wait for it to finish. In Mail Inbox, select an actionable candidate and request analysis. In Review, confirm or correct each proposed issue, explicitly mark a Verified Annotation, and create the Mail Case. Open the case and confirm a matching reply if it addresses that issue. Restart MailOps, sign in again, and reopen the case to verify the saved evidence and history.
 
 The implementation and acceptance status are tracked in issue [#20](https://github.com/cyljacky02/fumeki/issues/20) and [the M1 evidence record](docs/m1-evidence.md).

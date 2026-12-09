@@ -249,18 +249,50 @@ type oauthTokens struct {
 	Expires int    `json:"expires_in"`
 }
 
-func validScopes(scopes []string) bool {
+func validScopes(scopes []string) bool { return admitScopes(scopes) == nil }
+
+// admitScopes accepts a token that grants Mail.Read plus only read-only
+// identity or *.Read/*.ReadBasic Graph scopes. Microsoft returns every scope
+// already consented for the client, so extra read grants are tolerated (the
+// egress guard still limits use to GET mail folders and messages). Any other
+// scope, including a non-Graph resource, may carry write capability and blocks
+// sign-in with a distinct reason.
+func admitScopes(scopes []string) error {
 	var mail bool
 	for _, scope := range scopes {
-		switch strings.ToLower(strings.TrimPrefix(scope, graphOrigin+"/")) {
-		case "mail.read":
+		name := strings.ToLower(scope)
+		if strings.Contains(name, "/") {
+			trimmed, ok := strings.CutPrefix(name, graphOrigin+"/")
+			if !ok {
+				return &Failure{Kind: FailureWriteScope}
+			}
+			name = trimmed
+		}
+		switch {
+		case name == "mail.read":
 			mail = true
-		case "openid", "profile", "offline_access", "email", "user.read": // Additional read-only identity scopes may be returned by the tenant.
+		case name == "openid", name == "profile", name == "offline_access", name == "email":
+		case readOnlyScope(name):
 		default:
-			return false
+			return &Failure{Kind: FailureWriteScope}
 		}
 	}
-	return mail
+	if !mail {
+		return &Failure{Kind: FailureDenied}
+	}
+	return nil
+}
+
+func readOnlyScope(name string) bool {
+	parts := strings.Split(name, ".")
+	if len(parts) < 2 || parts[0] == "" {
+		return false
+	}
+	switch strings.Join(parts[1:], ".") {
+	case "read", "readbasic", "read.all", "readbasic.all", "read.shared", "readbasic.shared":
+		return true
+	}
+	return false
 }
 
 func (a *DeviceAuth) assemble(result oauthTokens, prior *credentials) (*credentials, error) {
@@ -271,8 +303,8 @@ func (a *DeviceAuth) assemble(result oauthTokens, prior *credentials) (*credenti
 	if len(scopes) == 0 && prior != nil {
 		scopes = prior.Scopes
 	}
-	if !validScopes(scopes) {
-		return nil, &Failure{Kind: FailureDenied}
+	if err := admitScopes(scopes); err != nil {
+		return nil, err
 	}
 	set := &credentials{Access: result.Access, Refresh: result.Refresh, Scopes: scopes, Expiry: time.Now().Add(time.Duration(result.Expires) * time.Second)}
 	if prior != nil {

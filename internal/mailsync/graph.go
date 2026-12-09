@@ -26,6 +26,9 @@ const (
 	FailureKeychain      FailureKind = "keychain_unavailable"
 	FailureOAuth         FailureKind = "oauth_blocked"
 	FailureNotConfigured FailureKind = "graph_not_configured"
+	// The token grants a scope beyond read-only access (for example
+	// Mail.ReadWrite or Mail.Send). Ask IT for a Mail.Read-only client.
+	FailureWriteScope FailureKind = "write_scope_granted"
 )
 
 // Failure excludes URLs, mail data, response bodies and upstream error strings.

@@ -28,8 +28,10 @@ func admissible(source Source, aspects []Aspect, expected map[Aspect]int64, curr
 	return nil
 }
 
+// A confirmed fact carries human authority whatever its origin: a human
+// accepting an AI or rule value confirms it (GLOSSARY 暫定判斷).
 func factMetadata[T any](fact Fact[T]) (int64, bool) {
-	return fact.Version, fact.Confirmed && fact.Source == SourceHuman
+	return fact.Version, fact.Confirmed
 }
 
 func aspectMetadata(c *Case, aspect Aspect) (int64, bool) {

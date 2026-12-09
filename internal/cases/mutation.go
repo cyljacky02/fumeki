@@ -412,7 +412,7 @@ func (m *mutation) apply(actor string, seq int64, now time.Time) (Operation, []C
 	}
 	var changes []Change
 	for _, aspect := range m.fields.aspects() {
-		old, next := applyAspect(&c, aspect, m.fields, seq)
+		old, next := applyAspect(&c, aspect, m.fields, m.factSource(aspect), seq)
 		change, err := newChange(aspect, old, next)
 		if err != nil {
 			return Operation{}, nil, nil, nil, err
@@ -460,26 +460,44 @@ func (m *mutation) apply(actor string, seq int64, now time.Time) (Operation, []C
 	return op, changes, correction, annotation, nil
 }
 
-func applyAspect(c *Case, aspect Aspect, f Fields, seq int64) (any, any) {
+// factSource attributes a committed fact to the AI proposal when the human
+// accepted the proposed value unchanged, and to the human otherwise. M1 only
+// admits human commands, so every committed fact is confirmed either way.
+func (m *mutation) factSource(aspect Aspect) Source {
+	if m.proposal == nil {
+		return m.cmd.Source
+	}
+	proposed, next := defaultsFromProposal(Fields{}, m.proposal).value(aspect), m.fields.value(aspect)
+	if proposed == nil || next == nil {
+		return m.cmd.Source
+	}
+	documents, err := encode(proposed, next)
+	if err != nil || string(documents[0]) != string(documents[1]) {
+		return m.cmd.Source
+	}
+	return SourceAI
+}
+
+func applyAspect(c *Case, aspect Aspect, f Fields, source Source, seq int64) (any, any) {
 	switch aspect {
 	case AspectTitle:
-		return setFact(&c.Title, *f.Title, seq)
+		return setFact(&c.Title, *f.Title, source, seq)
 	case AspectSystem:
-		return setFact(&c.SystemID, *f.SystemID, seq)
+		return setFact(&c.SystemID, *f.SystemID, source, seq)
 	case AspectPrimaryAssignee:
-		return setFact(&c.PrimaryAssigneeID, *f.PrimaryAssigneeID, seq)
+		return setFact(&c.PrimaryAssigneeID, *f.PrimaryAssigneeID, source, seq)
 	case AspectCollaborators:
-		return setFact(&c.CollaboratorIDs, *f.CollaboratorIDs, seq)
+		return setFact(&c.CollaboratorIDs, *f.CollaboratorIDs, source, seq)
 	case AspectLifecycle:
-		return setFact(&c.Lifecycle, *f.Lifecycle, seq)
+		return setFact(&c.Lifecycle, *f.Lifecycle, source, seq)
 	}
 	return nil, nil
 }
 
-func setFact[T any](fact *Fact[T], value T, seq int64) (before any, after Fact[T]) {
+func setFact[T any](fact *Fact[T], value T, source Source, seq int64) (before any, after Fact[T]) {
 	if fact.Version > 0 {
 		before = *fact
 	}
-	*fact = Fact[T]{Value: value, Source: SourceHuman, Confirmed: true, Version: seq}
+	*fact = Fact[T]{Value: value, Source: source, Confirmed: true, Version: seq}
 	return before, *fact
 }

@@ -147,7 +147,7 @@ esac
 	var records []decision.Classification
 	await(t, func() bool {
 		api.call("GET", "/proposals?mail_id="+alpha, "", 200, &records)
-		return len(records) == 2
+		return len(records) == 2 && slices.ContainsFunc(records, func(c decision.Classification) bool { return c.Kind == "no_case" })
 	})
 	if records[0].BasisID == records[1].BasisID {
 		t.Fatalf("requeue reused the Decision Basis: %+v", records)

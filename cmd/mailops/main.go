@@ -3,6 +3,8 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -10,11 +12,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
-	"os/exec"
 	"os/signal"
-	"path/filepath"
-	"runtime"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -26,6 +26,7 @@ import (
 	"github.com/cyljacky02/fumeki/internal/decision"
 	"github.com/cyljacky02/fumeki/internal/mailsync"
 	"github.com/cyljacky02/fumeki/internal/registry"
+	"github.com/cyljacky02/fumeki/internal/store"
 	"github.com/cyljacky02/fumeki/internal/web"
 )
 
@@ -52,23 +53,24 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		args = []string{"serve"}
 	}
 	if args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
-		_, err := fmt.Fprintln(out, "mailops serve|setup|doctor [-data-dir PATH]")
+		_, err := fmt.Fprintln(out, "mailops serve|setup|doctor|keygen [-data-dir PATH]")
 		return err
 	}
 	fs := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	fs.SetOutput(out)
-	defaultDir, err := dataDir()
-	if err != nil {
-		return err
-	}
-	directory := fs.String("data-dir", defaultDir, "protected local data directory")
+	directory := fs.String("data-dir", "", "protected local data directory (default: MAILOPS_DATA_DIR or OS local app dir)")
+	credKeyFile := fs.String("credential-key-file", os.Getenv("MAILOPS_CREDENTIAL_KEY_FILE"), "external private 32-byte key file for sealing Graph credentials (Linux/containers/override)")
 	var tenant, client, registryPath, codexPath, codexHome *string
-	var reauth *bool
+	var reauth, preflight, printLoginKey *bool
 	var port *int
-	var preflight *bool
+	var listenAddr, publicOrigin, loginKeyFile, keyOut *string
 	switch args[0] {
 	case "serve":
-		port = fs.Int("port", 10971, "loopback HTTP port (0 chooses an available port)")
+		port = fs.Int("port", 10971, "loopback HTTP port when -listen is not set (0 chooses an available port)")
+		listenAddr = fs.String("listen", os.Getenv("MAILOPS_LISTEN_ADDR"), "listener host:port (default 127.0.0.1:<port>; e.g. 0.0.0.0:10971 in containers)")
+		publicOrigin = fs.String("public-origin", os.Getenv("MAILOPS_PUBLIC_ORIGIN"), "canonical browser origin (required for non-loopback -listen; https:// required off-loopback)")
+		loginKeyFile = fs.String("login-key-file", os.Getenv("MAILOPS_LOGIN_KEY_FILE"), "external private file holding the web operator sign-in key")
+		printLoginKey = fs.Bool("print-login-key", false, "explicitly allow printing an ephemeral sign-in key to stdout on a non-loopback listener")
 	case "setup":
 		tenant = fs.String("tenant", "", "authorized Entra tenant ID (or organizations)")
 		client = fs.String("client-id", "", "tenant-approved Entra public application client ID")
@@ -78,8 +80,10 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		reauth = fs.Bool("reauth", false, "start a fresh delegated Graph login")
 	case "doctor":
 		preflight = fs.Bool("codex-preflight", false, "also run one synthetic classification through the real Codex runner (no mail is read or sent)")
+	case "keygen":
+		keyOut = fs.String("out", "", "path to write a new private 32-byte sealing key (must be outside -data-dir and Git)")
 	default:
-		return errors.New("use mailops serve, setup, or doctor")
+		return errors.New("use mailops serve, setup, doctor, or keygen")
 	}
 	if err := fs.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -90,15 +94,23 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	if fs.NArg() != 0 {
 		return errors.New("unexpected positional arguments")
 	}
-	db, err := app.Open(ctx, *directory)
+	if args[0] == "keygen" {
+		return runKeygen(*keyOut, *directory, out)
+	}
+	resolvedDir, err := resolveDataDir(*directory)
+	if err != nil {
+		return err
+	}
+	db, err := app.Open(ctx, resolvedDir)
 	if err != nil {
 		return err
 	}
 	defer db.Close()
-	cfg, err := readConfig(db.Dir)
+	cfg, err := readConfig(db)
 	if err != nil {
 		return err
 	}
+	secrets := mailsync.ResolveSecretStore(db, *credKeyFile)
 	if args[0] == "setup" {
 		current := bufio.NewReader(in)
 		cfg.Tenant, err = prompt(current, out, "Tenant ID", first(*tenant, cfg.Tenant), *tenant != "")
@@ -115,11 +127,11 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		if *codexHome != "" {
 			cfg.CodexHome = *codexHome
 		}
-		auth, err := mailsync.NewDeviceAuth(cfg.Tenant, cfg.ClientID)
+		auth, err := mailsync.NewDeviceAuth(cfg.Tenant, cfg.ClientID, secrets)
 		if err != nil {
 			return err
 		}
-		if err := writeConfig(db.Dir, cfg); err != nil {
+		if err := writeConfig(db, cfg); err != nil {
 			return err
 		}
 		a := app.New(db, mailsync.NewGraph(auth, nil), auth, cfg.runner(db.Dir), buildVersion())
@@ -127,7 +139,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	}
 	var auth *mailsync.DeviceAuth
 	if cfg.ClientID != "" {
-		auth, err = mailsync.NewDeviceAuth(cfg.Tenant, cfg.ClientID)
+		auth, err = mailsync.NewDeviceAuth(cfg.Tenant, cfg.ClientID, secrets)
 		if err != nil {
 			return err
 		}
@@ -149,23 +161,94 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		enc.SetIndent("", "  ")
 		return enc.Encode(map[string]any{"codex_preflight": result})
 	}
-	return serve(ctx, out, a, *port)
+	bind := strings.TrimSpace(*listenAddr)
+	if bind == "" {
+		bind = net.JoinHostPort("127.0.0.1", strconv.Itoa(*port))
+	}
+	keyPath := strings.TrimSpace(*loginKeyFile)
+	if keyPath == "" {
+		keyPath = probePlatformLoginKeyFile()
+	}
+	return serve(ctx, out, a, serveOptions{
+		listenAddr:    bind,
+		publicOrigin:  strings.TrimSpace(*publicOrigin),
+		loginKeyFile:  keyPath,
+		printLoginKey: *printLoginKey,
+	})
 }
 
-func serve(ctx context.Context, out io.Writer, a *app.App, port int) error {
-	listener, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+func runKeygen(outPath, dataDirFlag string, out io.Writer) error {
+	if strings.TrimSpace(outPath) == "" {
+		return errors.New("keygen requires -out PATH")
+	}
+	forbidden := strings.TrimSpace(dataDirFlag)
+	if forbidden == "" {
+		forbidden, _ = resolveDataDir("")
+	}
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return err
+	}
+	encoded := []byte(hex.EncodeToString(raw[:]) + "\n")
+	clear(raw[:])
+	defer clear(encoded)
+	if err := store.WritePrivateNewFile(outPath, forbidden, encoded); err != nil {
+		return err
+	}
+	_, err := fmt.Fprintf(out, "Created private 32-byte credential key at %s\n", outPath)
+	return err
+}
+
+type serveOptions struct {
+	listenAddr    string
+	publicOrigin  string
+	loginKeyFile  string
+	printLoginKey bool
+}
+
+func serve(ctx context.Context, out io.Writer, a *app.App, opts serveOptions) error {
+	listener, err := net.Listen("tcp", opts.listenAddr)
 	if err != nil {
 		return err
 	}
 	defer listener.Close()
-	handler, err := web.New(a.DB, listener.Addr().String())
+	boundAddr := listener.Addr().String()
+	bound, err := netip.ParseAddrPort(boundAddr)
+	if err != nil {
+		return fmt.Errorf("unexpected listener address %q", boundAddr)
+	}
+	var loginKey string
+	loadedFromFile := false
+	if opts.loginKeyFile != "" {
+		raw, err := store.ReadSecretFile(opts.loginKeyFile, a.DB.Dir, 1024)
+		if err != nil {
+			return fmt.Errorf("login key file: %w", err)
+		}
+		loginKey = strings.TrimSpace(string(raw))
+		clear(raw)
+		if err := web.ValidateLoginKey(loginKey); err != nil {
+			return fmt.Errorf("login key file: %w", err)
+		}
+		loadedFromFile = true
+	} else if !bound.Addr().IsLoopback() && !opts.printLoginKey {
+		return errors.New("non-loopback listener requires -login-key-file / MAILOPS_LOGIN_KEY_FILE (or explicit -print-login-key for local interactive containers)")
+	}
+	handler, err := web.New(a.DB, web.Config{
+		BoundAddr:    boundAddr,
+		PublicOrigin: opts.publicOrigin,
+		LoginKey:     loginKey,
+	})
 	if err != nil {
 		return err
 	}
 	handler.Assets(web.Embedded())
 	a.Routes(handler)
 	srv := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 2 * time.Minute, IdleTimeout: 30 * time.Second}
-	fmt.Fprintf(out, "MailOps http://%s\nLocal sign-in key (keep in this terminal) %s\n", listener.Addr(), handler.LoginKey())
+	if loadedFromFile {
+		fmt.Fprintf(out, "MailOps %s (listening on %s; sign-in key loaded from file)\n", handler.PublicOrigin(), boundAddr)
+	} else {
+		fmt.Fprintf(out, "MailOps %s\nLocal sign-in key (keep in this terminal) %s\n", handler.PublicOrigin(), handler.LoginKey())
+	}
 	workerCtx, cancelWorkers := context.WithCancel(ctx)
 	defer cancelWorkers()
 	workerResult := make(chan error, 1)
@@ -189,16 +272,21 @@ func serve(ctx context.Context, out io.Writer, a *app.App, port int) error {
 	cancelWorkers()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := srv.Shutdown(shutdownCtx); err != nil {
-		_ = srv.Close()
-	}
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			_ = srv.Close()
+		}
+	}()
 	if !workerStopped {
 		select {
 		case <-workerResult:
 		case <-shutdownCtx.Done():
-			return errors.Join(runErr, errors.New("worker shutdown deadline exceeded"))
+			runErr = errors.Join(runErr, errors.New("worker shutdown deadline exceeded"))
 		}
 	}
+	<-srvDone
 	return runErr
 }
 
@@ -319,33 +407,23 @@ func first(a, b string) string {
 	return b
 }
 
-func dataDir() (string, error) {
-	if configured := os.Getenv("MAILOPS_DATA_DIR"); configured != "" {
+func resolveDataDir(flagValue string) (string, error) {
+	if configured := strings.TrimSpace(flagValue); configured != "" {
 		return configured, nil
 	}
-	if runtime.GOOS == "darwin" {
-		home, err := os.UserHomeDir()
-		return filepath.Join(home, "Library", "Application Support", "MailOps"), err
+	if configured := strings.TrimSpace(os.Getenv("MAILOPS_DATA_DIR")); configured != "" {
+		return configured, nil
 	}
-	base, err := os.UserConfigDir()
-	return filepath.Join(base, "MailOps"), err
+	return defaultDataDir()
 }
 
-func readConfig(dir string) (Config, error) {
-	filename := filepath.Join(dir, "config.json")
-	info, err := os.Lstat(filename)
+func readConfig(db *store.DB) (Config, error) {
+	data, err := db.ReadPrivateFile("config.json", 16<<10)
 	if errors.Is(err, os.ErrNotExist) {
 		return Config{}, nil
 	}
 	if err != nil {
-		return Config{}, err
-	}
-	if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() > 16<<10 {
-		return Config{}, errors.New("config.json must be a private regular file")
-	}
-	data, err := os.ReadFile(filename)
-	if err != nil {
-		return Config{}, err
+		return Config{}, fmt.Errorf("config.json must be a private regular file: %w", err)
 	}
 	var cfg Config
 	if err := json.Unmarshal(data, &cfg); err != nil {
@@ -354,29 +432,18 @@ func readConfig(dir string) (Config, error) {
 	return cfg, nil
 }
 
-func writeConfig(dir string, cfg Config) error {
-	f, err := os.CreateTemp(dir, "config-*.tmp")
+func writeConfig(db *store.DB, cfg Config) error {
+	data, err := json.Marshal(cfg)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
-	err = json.NewEncoder(f).Encode(cfg)
-	if err == nil {
-		err = f.Sync()
-	}
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return err
-	}
-	return os.Rename(f.Name(), filepath.Join(dir, "config.json"))
+	return db.WritePrivateFile("config.json", append(data, '\n'))
 }
 
 func (c Config) runner(dir string) decision.RunnerConfig {
 	cfg := decision.RunnerConfig{CodexPath: c.CodexPath, CodexHome: c.CodexHome, DataDir: dir}
 	if cfg.CodexPath == "" {
-		cfg.CodexPath, _ = exec.LookPath("codex")
+		cfg.CodexPath = discoverCodexPath()
 	}
 	return cfg
 }

@@ -1,5 +1,3 @@
-//go:build darwin || linux
-
 package decision
 
 import (
@@ -11,24 +9,15 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 )
 
 // Codex isolation is best-effort until the Formal Release gate (owner
-// decision 2026-12-09, ADR 0009). The runner uses only platform-independent
+// decision 2026-12-09, ADR 0009). The runner uses cross-platform
 // least-privilege controls; Doctor reports the residual risks instead of
 // claiming isolation.
 const isolationMechanism = "best-effort"
 const maxOutputBytes = 1 << 20
-
-// residualRisks are the known limits of the best-effort runner. They are
-// reported verbatim by Doctor and never as a passed isolation check.
-var residualRisks = []string{
-	"Codex runs as the MailOps OS user; its read-only sandbox can read files that user can read, including the MailOps data directory",
-	"Codex model tools inside the read-only sandbox remain available; any tool event defers the result after the run",
-	"processes that Codex detaches into another session are not killed on timeout",
-}
 
 // RunnerConfig configures the Codex CLI. CodexHome optionally selects a
 // dedicated Codex home; otherwise the CLI uses the OS user's default home.
@@ -55,6 +44,7 @@ type runEnvironment struct {
 	home   string
 	root   string
 	work   string
+	env    []string
 }
 
 func resolveCodex(path string) (string, error) {
@@ -64,14 +54,7 @@ func resolveCodex(path string) (string, error) {
 	if !filepath.IsAbs(path) {
 		return "", errors.New("Codex CLI requires a configured absolute executable path")
 	}
-	info, err := os.Stat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
-		return "", errors.New("Codex CLI executable unavailable")
-	}
-	if info.Mode()&(os.ModeSetuid|os.ModeSetgid) != 0 {
-		return "", errors.New("Codex CLI executable changes OS identity")
-	}
-	return path, nil
+	return validateCodexExecutable(path)
 }
 
 // prepareEnvironment creates a private per-run directory with an empty working
@@ -87,10 +70,6 @@ func prepareEnvironment(cfg RunnerConfig) (*runEnvironment, error) {
 			return nil, errors.New("configured CODEX_HOME must be an existing absolute directory")
 		}
 	}
-	home, err := os.UserHomeDir()
-	if err != nil || !filepath.IsAbs(home) {
-		return nil, errors.New("OS home directory unavailable for the Codex CLI")
-	}
 	root, err := os.MkdirTemp("", "fumeki-codex-")
 	if err != nil {
 		return nil, errors.New("cannot create runner temporary directory")
@@ -98,7 +77,21 @@ func prepareEnvironment(cfg RunnerConfig) (*runEnvironment, error) {
 	if canonical, err := filepath.EvalSymlinks(root); err == nil {
 		root = canonical
 	}
-	env := &runEnvironment{config: cfg, home: home, root: root, work: filepath.Join(root, "work")}
+	home, err := os.UserHomeDir()
+	if err != nil || !filepath.IsAbs(home) {
+		if cfg.CodexHome == "" {
+			_ = removeAllWithRetry(root)
+			return nil, errors.New("OS home directory unavailable for the Codex CLI")
+		}
+		// Container runs with arbitrary UID and unset HOME can run with explicit CODEX_HOME.
+		home = root
+	}
+	envVars, err := buildRunEnv(cfg.CodexPath, home, root, cfg.CodexHome)
+	if err != nil {
+		_ = removeAllWithRetry(root)
+		return nil, err
+	}
+	env := &runEnvironment{config: cfg, home: home, root: root, work: filepath.Join(root, "work"), env: envVars}
 	if err := os.Mkdir(env.work, 0700); err != nil {
 		env.close()
 		return nil, errors.New("cannot create the empty runner work directory")
@@ -106,7 +99,7 @@ func prepareEnvironment(cfg RunnerConfig) (*runEnvironment, error) {
 	return env, nil
 }
 
-func (e *runEnvironment) close() { _ = os.RemoveAll(e.root) }
+func (e *runEnvironment) close() { _ = removeAllWithRetry(e.root) }
 
 // sweepRunDirectories removes per-run directories that a crash left behind.
 // Only directories older than maxAge are removed, so a concurrent run is safe.
@@ -114,26 +107,17 @@ func sweepRunDirectories(maxAge time.Duration) {
 	matches, _ := filepath.Glob(filepath.Join(os.TempDir(), "fumeki-codex-*"))
 	for _, path := range matches {
 		if info, err := os.Lstat(path); err == nil && info.IsDir() && time.Since(info.ModTime()) > maxAge {
-			_ = os.RemoveAll(path)
+			_ = removeAllWithRetry(path)
 		}
 	}
 }
 
-// environ passes only what the CLI needs: no tokens, proxies or app settings.
-func (e *runEnvironment) environ() []string {
-	env := []string{"PATH=/usr/bin:/bin", "LANG=C", "HOME=" + e.home, "TMPDIR=" + e.root}
-	if e.config.CodexHome != "" {
-		env = append(env, "CODEX_HOME="+e.config.CodexHome)
-	}
-	return env
-}
-
 func (e *runEnvironment) invoke(ctx context.Context, input []byte, args ...string) processResult {
-	return runProcess(ctx, e.config.CodexPath, args, e.work, e.environ(), input)
+	return runSupervisedProcess(ctx, e.config.CodexPath, args, e.work, e.env, input)
 }
 
 func (e *runEnvironment) probe(ctx context.Context) ProbeResult {
-	result := ProbeResult{Status: "BLOCKED", Mechanism: isolationMechanism, ResidualRisks: residualRisks, CLIAvailable: true}
+	result := ProbeResult{Status: "BLOCKED", Mechanism: isolationMechanism, ResidualRisks: platformResidualRisks(), CLIAvailable: true}
 	version := e.invoke(ctx, nil, "--version")
 	if version.err != nil {
 		result.Reason = version.reason()
@@ -233,40 +217,4 @@ func (b *boundedOutput) Write(p []byte) (int, error) {
 	}
 	_, _ = b.buffer.Write(p)
 	return n, nil
-}
-
-// runProcess starts the CLI in its own session and process group, so a
-// timeout or cancellation kills the CLI and every descendant that stays in
-// that group, and the operator's terminal signals never reach it.
-func runProcess(ctx context.Context, path string, args []string, dir string, env []string, input []byte) processResult {
-	cmd := exec.CommandContext(ctx, path, args...)
-	cmd.Dir, cmd.Env = dir, env
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	cmd.WaitDelay = 400 * time.Millisecond
-	cmd.Cancel = func() error {
-		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		if errors.Is(err, syscall.ESRCH) {
-			return os.ErrProcessDone
-		}
-		return err
-	}
-	var stdout, stderr boundedOutput
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	cmd.Stdin = bytes.NewReader(input)
-	if err := cmd.Start(); err != nil {
-		return processResult{err: err}
-	}
-	err := cmd.Wait()
-	// Also stop descendants that held output open after their parent exited.
-	if errors.Is(err, exec.ErrWaitDelay) {
-		_ = cmd.Cancel()
-	}
-	if err == nil && (stdout.truncated || stderr.truncated) {
-		err = errors.New("output limit exceeded")
-	}
-	if ctx.Err() != nil {
-		err = ctx.Err()
-	}
-	return processResult{stdout: stdout.Bytes(), stderr: stderr.Bytes(), err: err, started: true,
-		timedOut: errors.Is(ctx.Err(), context.DeadlineExceeded), truncated: stdout.truncated || stderr.truncated}
 }

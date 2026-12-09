@@ -2,7 +2,6 @@ package app_test
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -10,11 +9,17 @@ import (
 	"testing"
 
 	"github.com/cyljacky02/fumeki/internal/app"
+	"github.com/cyljacky02/fumeki/internal/codexstub"
 	"github.com/cyljacky02/fumeki/internal/decision"
 	"github.com/cyljacky02/fumeki/internal/evidence"
 	"github.com/cyljacky02/fumeki/internal/jobs"
 	"github.com/cyljacky02/fumeki/internal/mailsync"
 )
+
+func TestMain(m *testing.M) {
+	codexstub.MaybeMain()
+	os.Exit(m.Run())
+}
 
 // TARGETED (SB-02c): with no Codex CLI configured, analysis is BLOCKED. A queued analysis ends Deferred with its reason
 // preserved on both the Classification Record and the job, while intake rounds
@@ -98,19 +103,12 @@ func TestTARGETEDRepeatedAnalysisRequestIsHonest(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	stub := filepath.Join(t.TempDir(), "codex")
 	marker := filepath.Join(t.TempDir(), "signed-in")
-	script := fmt.Sprintf(`#!/bin/sh
-case " $* " in
-*" --version "*) echo 'codex-cli 0.0.0-stub';;
-*" login status "*) [ -e %q ] && echo 'Logged in' || { echo 'Not logged in'; exit 1; };;
-*" exec "*) /bin/cat >/dev/null; printf '%%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"{\"kind\":\"no_case\",\"reason\":\"informational\",\"issues\":[]}"}}' '{"type":"turn.completed"}';;
-*) exit 99;;
-esac
-`, marker)
-	if err := os.WriteFile(stub, []byte(script), 0700); err != nil {
-		t.Fatal(err)
-	}
+	stub := codexstub.Write(t, t.TempDir(), codexstub.Scenario{
+		Version:         "codex-cli 0.0.0-stub",
+		LoginMarkerPath: marker,
+		ExecStdout:      `{"type":"item.completed","item":{"type":"agent_message","text":"{\"kind\":\"no_case\",\"reason\":\"informational\",\"issues\":[]}"}}` + "\n" + `{"type":"turn.completed"}` + "\n",
+	})
 	upstream := newCannedMail()
 	upstream.ids = func() []string { return []string{"Alpha"} }
 	a := app.New(db, mailsync.NewGraph(targetedTokens{}, upstream.transport(t)), nil, decision.RunnerConfig{DataDir: directory, CodexPath: stub}, "test")

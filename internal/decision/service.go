@@ -24,7 +24,7 @@ func (s Service) Probe(ctx context.Context, actor access.Actor) (ProbeResult, er
 	env, err := s.environment()
 	if err != nil {
 		_, cliErr := resolveCodex(s.Runner.CodexPath)
-		return ProbeResult{Status: "BLOCKED", Reason: err.Error(), Mechanism: isolationMechanism, ResidualRisks: residualRisks, CLIAvailable: cliErr == nil}, nil
+		return ProbeResult{Status: "BLOCKED", Reason: err.Error(), Mechanism: isolationMechanism, ResidualRisks: platformResidualRisks(), CLIAvailable: cliErr == nil}, nil
 	}
 	defer env.close()
 	return s.probe(ctx, env), nil

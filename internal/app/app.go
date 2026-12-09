@@ -352,7 +352,7 @@ func (a *App) Doctor(ctx context.Context, actor access.Actor) (Diagnosis, error)
 	if err := access.Check(ctx, a.DB, actor, "read", access.Resource{Scope: "local", ID: "doctor"}, false); err != nil {
 		return Diagnosis{}, err
 	}
-	result := Diagnosis{OS: runtime.GOOS, Architecture: runtime.GOARCH, Database: a.DB.Dir + "/mailops.sqlite", Operator: actor,
+	result := Diagnosis{OS: runtime.GOOS, Architecture: runtime.GOARCH, Database: a.DB.Path(), Operator: actor,
 		Versions: Manifest{Build: a.Build, Schema: a.DB.Version, Prompt: decision.PromptVersion, Ruleset: "none", Policy: decision.PolicyVersion},
 		Graph:    GraphStatus{Status: "BLOCKED", Reason: "configure a tenant-authorized public client using mailops setup", Scopes: []string{}},
 	}

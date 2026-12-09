@@ -117,8 +117,8 @@ func TestTARGETEDDeferredUpgradeHitsBusySnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	uri := url.URL{Scheme: "file", Path: filepath.Join(db.Dir, "mailops.sqlite"), RawQuery: url.Values{"_pragma": {"busy_timeout(5000)"}, "_txlock": {"deferred"}}.Encode()}
-	raw, err := sql.Open("sqlite", uri.String())
+	uri := store.SQLiteURI(db.Path(), url.Values{"_pragma": {"busy_timeout(5000)"}, "_txlock": {"deferred"}})
+	raw, err := sql.Open("sqlite", uri)
 	if err != nil {
 		t.Fatal(err)
 	}

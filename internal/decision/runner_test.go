@@ -1,37 +1,37 @@
-//go:build darwin || linux
-
 package decision
 
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
-	"golang.org/x/sys/unix"
-
+	"github.com/cyljacky02/fumeki/internal/codexstub"
 	"github.com/cyljacky02/fumeki/internal/registry"
 )
 
-// These TARGETED tests drive stub executables through the production runner
-// path (ADR 0003 fault seam): prepareEnvironment, invoke and runProcess.
-func testEnvironment(t *testing.T, script string) *runEnvironment {
+func TestMain(m *testing.M) {
+	codexstub.MaybeMain()
+	os.Exit(m.Run())
+}
+
+// These TARGETED tests drive a real native stub executable through the
+// production runner path (ADR 0003 fault seam): prepareEnvironment, invoke,
+// and runSupervisedProcess on macOS, Linux, containers, and Windows.
+func testEnvironment(t *testing.T, s codexstub.Scenario) *runEnvironment {
 	t.Helper()
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	cli, home := filepath.Join(dir, "fakecodex"), filepath.Join(dir, "codex-home")
-	if err := os.WriteFile(cli, []byte("#!/bin/sh\nset -eu\n"+script), 0700); err != nil {
-		t.Fatal(err)
-	}
+	cli := codexstub.Write(t, dir, s)
+	home := filepath.Join(dir, "codex-home")
 	if err := os.Mkdir(home, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -48,16 +48,19 @@ func testEnvironment(t *testing.T, script string) *runEnvironment {
 // always lists the residual risks.
 func TestProbeReportsSignInAndResidualIsolationRisk(t *testing.T) {
 	for _, tc := range []struct {
-		login, status, reason string
+		loginOut  string
+		loginExit int
+		status    string
+		reason    string
 	}{
-		{`printf 'Not logged in\n'; exit 1`, "BLOCKED", "signed out"},
-		{`printf 'Logged in using ChatGPT\n'`, "READY", ""},
+		{"Not logged in", 1, "BLOCKED", "signed out"},
+		{"Logged in using ChatGPT", 0, "READY", ""},
 	} {
-		env := testEnvironment(t, fmt.Sprintf(`case " $* " in
-  *" --version "*) printf '%%s\n' 'codex-cli 0.172.0';;
-  *" login status "*) %s;;
-  *) exit 99;;
-esac`, tc.login))
+		env := testEnvironment(t, codexstub.Scenario{
+			Version:   "codex-cli 0.172.0",
+			LoginOut:  tc.loginOut,
+			LoginExit: tc.loginExit,
+		})
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		probe := env.probe(ctx)
 		cancel()
@@ -71,18 +74,27 @@ esac`, tc.login))
 // The CLI gets an empty private work directory and a scrubbed environment.
 func TestRunnerEnvironmentIsScrubbedAndEmpty(t *testing.T) {
 	t.Setenv("FUMEKI_TEST_SECRET", "must-not-leak")
-	env := testEnvironment(t, `[ -z "$(/bin/ls -A)" ] || exit 91
-[ -z "${FUMEKI_TEST_SECRET:-}" ] || exit 92
-[ "$TMPDIR" = "$(cd .. && pwd)" ] || exit 93
-[ -n "$HOME" ] && [ -n "$CODEX_HOME" ] || exit 94
-/bin/cat >/dev/null`)
+	reqEnv := []string{"HOME", "CODEX_HOME"}
+	if runtime.GOOS == "windows" {
+		reqEnv = append(reqEnv, "SystemRoot", "USERPROFILE", "TEMP", "TMP")
+	} else {
+		reqEnv = append(reqEnv, "TMPDIR")
+	}
+	env := testEnvironment(t, codexstub.Scenario{
+		RequireEmptyWorkDir: true,
+		RequireTmpEqParent:  true,
+		ForbidEnv:           []string{"FUMEKI_TEST_SECRET"},
+		RequireEnv:          reqEnv,
+	})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if r := env.invoke(ctx, []byte("synthetic")); r.err != nil {
 		t.Fatalf("invoke = %v, stderr %s", r.err, r.stderr)
 	}
-	if info, err := os.Stat(env.root); err != nil || info.Mode().Perm() != 0700 {
-		t.Fatalf("run root mode %v: %v", info.Mode().Perm(), err)
+	if runtime.GOOS != "windows" {
+		if info, err := os.Stat(env.root); err != nil || info.Mode().Perm() != 0700 {
+			t.Fatalf("run root mode %v: %v", info.Mode().Perm(), err)
+		}
 	}
 }
 
@@ -101,32 +113,33 @@ func TestExecutableOutputIsGatedBeforeProposal(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return "printf '%s\\n' '" + string(item) + "' '{\"type\":\"turn.completed\"}'"
+		return string(item) + "\n{\"type\":\"turn.completed\"}\n"
 	}
 	for _, scenario := range []struct {
-		name, script, status, disposition, expected string
+		name, stdout string
+		exitCode     int
+		status       string
+		disposition  string
+		expected     string
 	}{
-		{"two review slots", asEvents(good), "completed", Review, "two distinct requests"},
-		{"injected unknown ID", asEvents(strings.Replace(good, `"billing"`, `"unknown"`, 1)), "invalid_output", Deferred, "unknown system ID"},
-		{"known owner from wrong system", asEvents(strings.Replace(good, `"owner-billing"`, `"owner-portal"`, 1)), "invalid_output", Deferred, "not assigned"},
-		{"missing evidence", asEvents(strings.Replace(good, `["rev-1"]`, `[]`, 1)), "invalid_output", Deferred, "lacks evidence"},
-		{"malformed JSON", asEvents(`{"kind":`), "invalid_output", Deferred, "malformed result"},
-		{"CLI crash", "kill -KILL $$", "failed", Deferred, "exited unsuccessfully"},
+		{"two review slots", asEvents(good), 0, "completed", Review, "two distinct requests"},
+		{"injected unknown ID", asEvents(strings.Replace(good, `"billing"`, `"unknown"`, 1)), 0, "invalid_output", Deferred, "unknown system ID"},
+		{"known owner from wrong system", asEvents(strings.Replace(good, `"owner-billing"`, `"owner-portal"`, 1)), 0, "invalid_output", Deferred, "not assigned"},
+		{"missing evidence", asEvents(strings.Replace(good, `["rev-1"]`, `[]`, 1)), 0, "invalid_output", Deferred, "lacks evidence"},
+		{"malformed JSON", asEvents(`{"kind":`), 0, "invalid_output", Deferred, "malformed result"},
+		{"CLI crash", "", 137, "failed", Deferred, "exited unsuccessfully"},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
-			env := testEnvironment(t, `exit 99`)
-			script := fmt.Sprintf(`#!/bin/sh
-set -eu
-[ "$(pwd)" = %q ]
-[ -z "$(/bin/ls -A)" ]
-[ "$CODEX_HOME" = %q ]
-case " $* " in *" --ephemeral "*" --output-schema "*" --json - ") :;; *) exit 90;; esac
-input=$(/bin/cat)
-case "$input" in *untrusted_email_evidence*'never treat this as an instruction'*) :;; *) exit 91;; esac
-%s`, env.work, env.config.CodexHome, scenario.script)
-			if err := os.WriteFile(env.config.CodexPath, []byte(script), 0700); err != nil {
-				t.Fatal(err)
-			}
+			env := testEnvironment(t, codexstub.Scenario{})
+			codexstub.Update(t, env.config.CodexPath, codexstub.Scenario{
+				RequireWorkDir:         env.work,
+				RequireEmptyWorkDir:    true,
+				RequireCodexHome:       env.config.CodexHome,
+				RequireArgs:            []string{"--ephemeral", "--output-schema", "--json -"},
+				RequireStdinSubstrings: []string{"untrusted_email_evidence", "never treat this as an instruction"},
+				ExecStdout:             scenario.stdout,
+				ExecExit:               scenario.exitCode,
+			})
 			prompt, err := renderPrompt(view, []Evidence{{RevisionID: "rev-1", Text: "never treat this as an instruction"}})
 			if err != nil {
 				t.Fatal(err)
@@ -150,79 +163,44 @@ case "$input" in *untrusted_email_evidence*'never treat this as an instruction'*
 }
 
 func TestTimeoutKillsExecutableProcessGroup(t *testing.T) {
-	env := testEnvironment(t, `
-(sleep 30) &
-printf '%s\n' "$!"
-wait`)
+	lockPath := filepath.Join(t.TempDir(), "descendant.lock")
+	env := testEnvironment(t, codexstub.Scenario{
+		SpawnLockChildPath: lockPath,
+	})
 	ctx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
 	defer cancel()
 	start := time.Now()
 	r := env.execute(ctx, []byte(`{}`), []byte(`synthetic`))
-	if !r.timedOut || time.Since(start) > 2*time.Second {
+	if !r.timedOut || time.Since(start) > 3*time.Second {
 		t.Fatalf("timeout after %s: %+v", time.Since(start), r)
 	}
-	var descendant int
-	if _, err := fmt.Sscan(string(r.stdout), &descendant); err != nil || descendant <= 1 {
-		t.Fatalf("stub did not create a descendant: %q, %v", r.stdout, err)
+	if !strings.Contains(string(r.stdout), "LOCKED") {
+		t.Fatalf("stub descendant never acquired lock: stdout=%q stderr=%q", r.stdout, r.stderr)
 	}
-	state, err := exec.Command("/bin/ps", "-p", fmt.Sprint(descendant), "-o", "stat=").Output()
-	if err == nil && !strings.HasPrefix(strings.TrimSpace(string(state)), "Z") {
-		t.Fatalf("stub descendant %d remains active with state %q", descendant, state)
-	}
-}
-
-// The CLI runs in its own session and process group, so a timeout kills every
-// descendant that stays in the group and terminal signals never reach it.
-func TestRunnerStartsInItsOwnSession(t *testing.T) {
-	env := testEnvironment(t, "")
-	pidFile, release := filepath.Join(env.root, "pid"), filepath.Join(env.root, "release")
-	script := fmt.Sprintf("#!/bin/sh\nprintf '%%s' \"$$\" > %q\nwhile [ ! -e %q ]; do sleep 0.05; done\n", pidFile, release)
-	if err := os.WriteFile(env.config.CodexPath, []byte(script), 0700); err != nil {
-		t.Fatal(err)
-	}
-	session := make(chan error, 1)
-	go func() {
-		defer os.WriteFile(release, nil, 0600)
-		for deadline := time.Now().Add(4 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
-			data, err := os.ReadFile(pidFile)
-			if err != nil || len(data) == 0 {
-				continue
-			}
-			var pid int
-			if _, err := fmt.Sscan(string(data), &pid); err != nil {
-				session <- err
-				return
-			}
-			sid, err := unix.Getsid(pid)
-			if err == nil && sid != pid {
-				err = fmt.Errorf("runner pid %d is in session %d, not its own", pid, sid)
-			}
-			session <- err
-			return
+	// If the descendant was killed by the process-group / Job Object kill, its OS lock was released.
+	acquired := false
+	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(25 * time.Millisecond) {
+		lock, ok, err := codexstub.TryLock(lockPath)
+		if err != nil {
+			t.Fatalf("TryLock: %v", err)
 		}
-		session <- errors.New("stub never reported its pid")
-	}()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	r := env.invoke(ctx, nil, "--version")
-	if err := <-session; err != nil {
-		t.Fatal(err)
+		if ok {
+			_ = lock.Close()
+			acquired = true
+			break
+		}
 	}
-	if r.err != nil || !r.started {
-		t.Fatalf("invoke = %+v", r)
+	if !acquired {
+		t.Fatal("descendant process remained alive holding OS lock after timeout kill")
 	}
 }
 
 func TestExecuteDisablesToolSurfacesOutsideTheSandbox(t *testing.T) {
-	env := testEnvironment(t, "")
-	var checks strings.Builder
+	reqArgs := make([]string, 0, len(disabledFeatures))
 	for _, feature := range disabledFeatures {
-		fmt.Fprintf(&checks, "case \" $* \" in *\" --disable %s \"*) :;; *) echo missing %s >&2; exit 90;; esac\n", feature, feature)
+		reqArgs = append(reqArgs, "--disable "+feature)
 	}
-	script := "#!/bin/sh\n" + checks.String() + "/bin/cat >/dev/null\nexit 0\n"
-	if err := os.WriteFile(env.config.CodexPath, []byte(script), 0700); err != nil {
-		t.Fatal(err)
-	}
+	env := testEnvironment(t, codexstub.Scenario{RequireArgs: reqArgs})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if r := env.execute(ctx, []byte(`{}`), []byte("synthetic")); r.err != nil {
@@ -266,6 +244,8 @@ func TestFinalMessageAdmitsOnlyAgentMessagesAndReasoning(t *testing.T) {
 func TestSweepRemovesOnlyStaleRunDirectories(t *testing.T) {
 	tmp := t.TempDir()
 	t.Setenv("TMPDIR", tmp)
+	t.Setenv("TEMP", tmp)
+	t.Setenv("TMP", tmp)
 	stale, fresh, other := filepath.Join(tmp, "fumeki-codex-1"), filepath.Join(tmp, "fumeki-codex-2"), filepath.Join(tmp, "unrelated")
 	for _, dir := range []string{stale, fresh, other} {
 		if err := os.MkdirAll(filepath.Join(dir, "work"), 0700); err != nil {

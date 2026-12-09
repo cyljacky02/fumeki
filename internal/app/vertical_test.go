@@ -158,7 +158,7 @@ type client struct {
 
 func openSession(t *testing.T, a *app.App) *client {
 	t.Helper()
-	server, err := web.New(a.DB, "127.0.0.1:10971")
+	server, err := web.New(a.DB, web.Config{BoundAddr: "127.0.0.1:10971"})
 	if err != nil {
 		t.Fatal(err)
 	}

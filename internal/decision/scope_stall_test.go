@@ -1,5 +1,3 @@
-//go:build darwin || linux
-
 package decision
 
 import (
@@ -15,6 +13,7 @@ import (
 
 	"github.com/cyljacky02/fumeki/internal/access"
 	"github.com/cyljacky02/fumeki/internal/audit"
+	"github.com/cyljacky02/fumeki/internal/codexstub"
 	"github.com/cyljacky02/fumeki/internal/mailsync"
 	"github.com/cyljacky02/fumeki/internal/store"
 )
@@ -65,12 +64,12 @@ func TestTARGETEDScopeChangeDuringAnalysisDoesNotStallIntake(t *testing.T) {
 	}
 
 	const codexSeconds = 3
-	env := testEnvironment(t, "")
+	env := testEnvironment(t, codexstub.Scenario{})
 	started := filepath.Join(env.root, "started")
-	script := fmt.Sprintf("#!/bin/sh\n/usr/bin/touch %q\n/bin/sleep %d\n/bin/cat >/dev/null\n", started, codexSeconds)
-	if err := os.WriteFile(env.config.CodexPath, []byte(script), 0700); err != nil {
-		t.Fatal(err)
-	}
+	codexstub.Update(t, env.config.CodexPath, codexstub.Scenario{
+		TouchFile: started,
+		SleepMS:   codexSeconds * 1000,
+	})
 	analysis := make(chan error, 1)
 	go func() {
 		analysis <- mail.WithCandidate(ctx, worker, items[0].ID, items[0].Fingerprint, func(mailsync.Item) error {

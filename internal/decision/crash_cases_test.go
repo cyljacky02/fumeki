@@ -1,5 +1,3 @@
-//go:build darwin || linux
-
 package decision_test
 
 import (
@@ -10,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -19,6 +16,7 @@ import (
 	"github.com/cyljacky02/fumeki/internal/access"
 	"github.com/cyljacky02/fumeki/internal/app"
 	"github.com/cyljacky02/fumeki/internal/cases"
+	"github.com/cyljacky02/fumeki/internal/codexstub"
 	"github.com/cyljacky02/fumeki/internal/decision"
 	"github.com/cyljacky02/fumeki/internal/mailsync"
 	"github.com/cyljacky02/fumeki/internal/registry"
@@ -103,11 +101,11 @@ func TestTARGETEDCrashAfterProviderRunCreatesAtMostOneCase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stub := filepath.Join(t.TempDir(), "codex")
-	script := "#!/bin/sh\ncase \" $* \" in\n*\" --version \"*) echo 'codex-cli 0.0.0-stub';;\n*\" login status \"*) echo 'Logged in';;\n*\" exec \"*) /bin/cat >/dev/null; printf '%s\\n' '" + string(event) + "' '{\"type\":\"turn.completed\"}';;\n*) exit 99;;\nesac\n"
-	if err := os.WriteFile(stub, []byte(script), 0700); err != nil {
-		t.Fatal(err)
-	}
+	stub := codexstub.Write(t, t.TempDir(), codexstub.Scenario{
+		Version:    "codex-cli 0.0.0-stub",
+		LoginOut:   "Logged in",
+		ExecStdout: string(event) + "\n{\"type\":\"turn.completed\"}\n",
+	})
 	a = app.New(db, oneMessageGraph(t), nil, decision.RunnerConfig{DataDir: directory, CodexPath: stub}, "test")
 	if err := db.Write(ctx, func(tx *sql.Tx) error {
 		_, err := tx.Exec(`CREATE TEMP TRIGGER targeted_fail_publication BEFORE INSERT ON decision_classifications BEGIN SELECT RAISE(ABORT, 'targeted failpoint'); END`)

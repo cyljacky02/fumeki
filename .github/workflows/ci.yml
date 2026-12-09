@@ -1,0 +1,135 @@
+name: Cross-platform CI
+
+on:
+  push:
+    branches: [main, "cyljacky02/**"]
+  pull_request:
+
+jobs:
+  ui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - run: npm --prefix ui ci
+      - run: npm --prefix ui run typecheck
+      - run: npm --prefix ui run build
+
+  go-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+      - name: Vet
+        run: go vet ./...
+      - name: Test (Linux/macOS with race)
+        if: runner.os != 'Windows'
+        run: go test -race -count=1 ./...
+      - name: Test (Windows pure Go)
+        if: runner.os == 'Windows'
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go test -count=1 ./...
+          go build -o mailops.exe ./cmd/mailops
+      - name: Build (Linux pure Go)
+        if: runner.os == 'Linux'
+        env:
+          CGO_ENABLED: "0"
+        run: go build -o mailops ./cmd/mailops
+      - name: Build (macOS cgo)
+        if: runner.os == 'macOS'
+        env:
+          CGO_ENABLED: "1"
+        run: go build -o mailops ./cmd/mailops
+
+  container-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build container image
+        run: docker build -t mailops:ci .
+      - name: Container doctor, serve, auth, lock, and restart smoke
+        run: |
+          set -eu
+          docker volume create mailops-ci-data >/dev/null
+          docker volume create mailops-ci-secrets >/dev/null
+          cleanup() {
+            docker rm -f mailops-smoke >/dev/null 2>&1 || true
+            docker volume rm -f mailops-ci-data mailops-ci-secrets >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          docker run --rm --user 0:0 --entrypoint sh \
+            -v mailops-ci-data:/var/lib/mailops \
+            -v mailops-ci-secrets:/run/secrets \
+            mailops:ci -c 'chown 10001:10001 /var/lib/mailops /run/secrets && chmod 0750 /var/lib/mailops /run/secrets && printf "%s\n" "ci-container-login-key-0123456789abcdef" > /run/secrets/mailops_login_key && chown 0:10001 /run/secrets/mailops_login_key && chmod 0440 /run/secrets/mailops_login_key'
+
+          # 1. Keygen + Doctor initialize volume data dir and report JSON.
+          docker run --rm --user 10001:10001 \
+            -v mailops-ci-data:/var/lib/mailops \
+            -v mailops-ci-secrets:/secrets \
+            mailops:ci keygen -out /secrets/mailops_credential_key
+          docker run --rm \
+            -v mailops-ci-data:/var/lib/mailops \
+            -v mailops-ci-secrets:/run/secrets:ro \
+            mailops:ci doctor | tee doctor.json
+          grep -q '"os": "linux"' doctor.json
+
+          # 2. Serve with published loopback port and file-based login key (no key in logs).
+          docker run -d --name mailops-smoke \
+            -p 127.0.0.1:18091:10971 \
+            -e MAILOPS_PUBLIC_ORIGIN=http://127.0.0.1:18091 \
+            -v mailops-ci-data:/var/lib/mailops \
+            -v mailops-ci-secrets:/run/secrets:ro \
+            mailops:ci serve
+
+          for i in $(seq 1 30); do
+            if curl -sf -H "Host: 127.0.0.1:18091" http://127.0.0.1:18091/ >/dev/null; then
+              break
+            fi
+            sleep 0.2
+          done
+
+          # 3. Verify login key did not leak into container logs.
+          if docker logs mailops-smoke 2>&1 | grep -q "ci-container-login-key"; then
+            echo "ERROR: login key leaked to container logs" >&2
+            exit 1
+          fi
+
+          # 4. Verify second process in same container volume is refused by OS lock.
+          if docker exec mailops-smoke /usr/local/bin/mailops doctor >/dev/null 2>&1; then
+            echo "ERROR: second instance acquired locked data directory" >&2
+            exit 1
+          fi
+
+          # 5. Verify session login + CSRF + authenticated doctor API.
+          LOGIN=$(curl -sf -c cookies.txt \
+            -H "Origin: http://127.0.0.1:18091" \
+            -H "Content-Type: application/json" \
+            -d '{"key":"ci-container-login-key-0123456789abcdef"}' \
+            http://127.0.0.1:18091/api/v1/session)
+          CSRF=$(echo "$LOGIN" | sed -n 's/.*"csrf":"\([^"]*\)".*/\1/p')
+          test -n "$CSRF"
+          curl -sf -b cookies.txt \
+            -H "Origin: http://127.0.0.1:18091" \
+            -H "X-CSRF-Token: $CSRF" \
+            http://127.0.0.1:18091/api/v1/doctor | grep -q '"os":"linux"'
+
+          # 6. Restart container and confirm clean recovery.
+          docker stop mailops-smoke
+          docker rm mailops-smoke
+          docker run --rm \
+            -v mailops-ci-data:/var/lib/mailops \
+            -v mailops-ci-secrets:/run/secrets:ro \
+            mailops:ci doctor | grep -q '"schema": 11'

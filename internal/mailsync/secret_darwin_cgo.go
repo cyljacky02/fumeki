@@ -50,11 +50,25 @@ static OSStatus fumeki_write(const char *account, const UInt8 *value, CFIndex le
 */
 import "C"
 
-import "unsafe"
+import (
+	"context"
+	"unsafe"
 
-func protectedCacheSupported() bool { return true }
+	"github.com/cyljacky02/fumeki/internal/store"
+)
 
-func protectedCacheRead(account string) ([]byte, error) {
+type darwinKeychainStore struct{}
+
+func platformDefaultSecretStore(*store.DB) SecretStore { return darwinKeychainStore{} }
+
+func (darwinKeychainStore) Backend() string { return "darwin-keychain" }
+
+func (darwinKeychainStore) Check(ctx context.Context) error { return ctx.Err() }
+
+func (darwinKeychainStore) Load(ctx context.Context, account string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	key := C.CString(account)
 	defer C.free(unsafe.Pointer(key))
 	var data C.CFDataRef
@@ -63,21 +77,24 @@ func protectedCacheRead(account string) ([]byte, error) {
 		defer C.CFRelease(C.CFTypeRef(data))
 		size := C.CFDataGetLength(data)
 		if size <= 0 || size > 1<<20 {
-			return nil, &Failure{Kind: FailureKeychain}
+			return nil, &Failure{Kind: FailureKeychain, Detail: "macOS Keychain returned an invalid credential size"}
 		}
 		return C.GoBytes(unsafe.Pointer(C.CFDataGetBytePtr(data)), C.int(size)), nil
 	case C.errSecItemNotFound:
-		return nil, &Failure{Kind: FailureReauth}
+		return nil, ErrSecretNotFound
 	default:
-		return nil, &Failure{Kind: FailureKeychain}
+		return nil, &Failure{Kind: FailureKeychain, Detail: "macOS Keychain read failed"}
 	}
 }
 
-func protectedCacheWrite(account string, value []byte) error {
+func (darwinKeychainStore) Save(ctx context.Context, account string, value []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	key := C.CString(account)
 	defer C.free(unsafe.Pointer(key))
 	if len(value) == 0 || C.fumeki_write(key, (*C.UInt8)(unsafe.Pointer(&value[0])), C.CFIndex(len(value))) != C.errSecSuccess {
-		return &Failure{Kind: FailureKeychain}
+		return &Failure{Kind: FailureKeychain, Detail: "macOS Keychain write failed"}
 	}
 	return nil
 }

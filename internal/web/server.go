@@ -12,9 +12,13 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/cyljacky02/fumeki/internal/access"
 	"github.com/cyljacky02/fumeki/internal/audit"
@@ -23,19 +27,33 @@ import (
 
 const sessionCookie = "mailops_session"
 
+// Config configures the web edge. BoundAddr is the actual listening host:port;
+// PublicOrigin is the exact canonical browser origin (scheme://host[:port]).
+// Non-loopback listeners must provide an explicit PublicOrigin, and
+// non-loopback PublicOrigins must use https://.
+type Config struct {
+	BoundAddr    string
+	PublicOrigin string
+	LoginKey     string
+}
+
 type session struct {
 	CSRF  string `json:"csrf"`
 	until time.Time
 }
 
 type Server struct {
-	db       *store.DB
-	host     string
-	key      string
-	mux      *http.ServeMux
-	mu       sync.Mutex
-	sessions map[string]session
-	denials  map[string]denialWindow
+	db            *store.DB
+	scheme        string
+	expectedHost  string
+	publicOrigin  string
+	secureCookies bool
+	key           string
+	mux           *http.ServeMux
+	mu            sync.Mutex
+	sessions      map[string]session
+	denials       map[string]denialWindow
+	loginFails    []time.Time
 }
 
 // denialWindow aggregates unauthenticated denial audits per reason.
@@ -44,7 +62,12 @@ type denialWindow struct {
 	suppressed int
 }
 
-const denialAuditWindow = time.Minute
+const (
+	denialAuditWindow  = time.Minute
+	loginThrottleLimit = 10
+	loginThrottleWin   = time.Minute
+	minLoginKeyLen     = 24
+)
 
 type Handler func(http.ResponseWriter, *http.Request, access.Actor) error
 
@@ -56,12 +79,38 @@ type clientError struct {
 func (e *clientError) Error() string           { return e.message }
 func Problem(status int, message string) error { return &clientError{status, message} }
 
-func New(db *store.DB, host string) (*Server, error) {
-	ip, _, err := net.SplitHostPort(host)
-	if err != nil || ip != "127.0.0.1" {
-		return nil, errors.New("MailOps requires an IPv4 loopback listener")
+func New(db *store.DB, cfg Config) (*Server, error) {
+	bound, err := netip.ParseAddrPort(strings.TrimSpace(cfg.BoundAddr))
+	if err != nil {
+		return nil, errors.New("web server requires a numeric listen host:port")
 	}
-	s := &Server{db: db, host: host, key: rand.Text(), mux: http.NewServeMux(), sessions: make(map[string]session)}
+	rawOrigin := strings.TrimSpace(cfg.PublicOrigin)
+	if rawOrigin == "" {
+		if !bound.Addr().IsLoopback() {
+			return nil, errors.New("non-loopback listener requires an explicit public origin (-public-origin or MAILOPS_PUBLIC_ORIGIN)")
+		}
+		rawOrigin = "http://" + bound.String()
+	}
+	scheme, canonicalHost, canonicalOrigin, err := parsePublicOrigin(rawOrigin)
+	if err != nil {
+		return nil, err
+	}
+	key := cfg.LoginKey
+	if key == "" {
+		key = rand.Text()
+	} else if err := ValidateLoginKey(key); err != nil {
+		return nil, err
+	}
+	s := &Server{
+		db:            db,
+		scheme:        scheme,
+		expectedHost:  canonicalHost,
+		publicOrigin:  canonicalOrigin,
+		secureCookies: scheme == "https",
+		key:           key,
+		mux:           http.NewServeMux(),
+		sessions:      make(map[string]session),
+	}
 	s.mux.HandleFunc("POST /api/v1/session", s.login)
 	s.Route("GET /api/v1/session", func(w http.ResponseWriter, r *http.Request, _ access.Actor) error {
 		session, _, _ := s.authenticate(r)
@@ -72,14 +121,110 @@ func New(db *store.DB, host string) (*Server, error) {
 		s.mu.Lock()
 		delete(s.sessions, id)
 		s.mu.Unlock()
-		http.SetCookie(w, &http.Cookie{Name: sessionCookie, Path: "/api/v1", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+		http.SetCookie(w, &http.Cookie{
+			Name:     sessionCookie,
+			Path:     "/api/v1",
+			MaxAge:   -1,
+			HttpOnly: true,
+			Secure:   s.secureCookies,
+			SameSite: http.SameSiteStrictMode,
+		})
 		w.WriteHeader(http.StatusNoContent)
 		return nil
 	})
 	return s, nil
 }
 
-func (s *Server) LoginKey() string { return s.key }
+// ValidateLoginKey checks that an operator-supplied login key has sufficient
+// length and contains only non-whitespace printable ASCII characters.
+func ValidateLoginKey(key string) error {
+	if len(key) < minLoginKeyLen || len(key) > 512 {
+		return fmt.Errorf("login key must be between %d and 512 characters", minLoginKeyLen)
+	}
+	for _, r := range key {
+		if unicode.IsSpace(r) || r < 0x21 || r > 0x7e {
+			return errors.New("login key must contain only printable non-whitespace ASCII characters")
+		}
+	}
+	return nil
+}
+
+func parsePublicOrigin(raw string) (scheme, canonicalHost, canonicalOrigin string, err error) {
+	if strings.Contains(raw, "*") {
+		return "", "", "", errors.New("public origin must not contain wildcards")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", "", "", errors.New("invalid public origin URL")
+	}
+	scheme = strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", "", "", errors.New("public origin scheme must be http or https")
+	}
+	if u.User != nil || u.Opaque != "" || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+		return "", "", "", errors.New("public origin must contain only scheme, host, and optional port")
+	}
+	hostName := strings.ToLower(u.Hostname())
+	if hostName == "" {
+		return "", "", "", errors.New("public origin requires a host")
+	}
+	if addr, parseErr := netip.ParseAddr(hostName); parseErr == nil {
+		if addr.IsUnspecified() {
+			return "", "", "", errors.New("public origin must not use an unspecified IP address")
+		}
+		if scheme == "http" && !addr.IsLoopback() {
+			return "", "", "", errors.New("non-loopback public origin requires https://")
+		}
+	} else if scheme == "http" && hostName != "localhost" {
+		return "", "", "", errors.New("non-loopback public origin requires https://")
+	}
+	port := u.Port()
+	if port != "" {
+		n, convErr := strconv.Atoi(port)
+		if convErr != nil || n < 1 || n > 65535 {
+			return "", "", "", errors.New("invalid public origin port")
+		}
+		if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+			port = ""
+		}
+	}
+	canonicalHost = formatCanonicalHost(hostName, port)
+	canonicalOrigin = scheme + "://" + canonicalHost
+	return scheme, canonicalHost, canonicalOrigin, nil
+}
+
+func formatCanonicalHost(hostname, port string) string {
+	if port != "" {
+		return net.JoinHostPort(hostname, port)
+	}
+	if strings.Contains(hostname, ":") {
+		return "[" + hostname + "]"
+	}
+	return hostname
+}
+
+func (s *Server) normalizeRequestHost(raw string) (string, bool) {
+	if raw == "" {
+		return "", false
+	}
+	host := strings.ToLower(strings.TrimSpace(raw))
+	h, p, err := net.SplitHostPort(host)
+	if err != nil {
+		// No port supplied; validate bare host or bracketed IPv6.
+		trimmed := strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
+		if trimmed == "" || strings.ContainsAny(trimmed, " /@") {
+			return "", false
+		}
+		return formatCanonicalHost(trimmed, ""), true
+	}
+	if (s.scheme == "http" && p == "80") || (s.scheme == "https" && p == "443") {
+		p = ""
+	}
+	return formatCanonicalHost(h, p), true
+}
+
+func (s *Server) LoginKey() string     { return s.key }
+func (s *Server) PublicOrigin() string { return s.publicOrigin }
 
 func (s *Server) Route(pattern string, handle Handler) {
 	s.mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
@@ -106,15 +251,22 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Content-Security-Policy", "default-src 'self'; connect-src 'self'; img-src 'self'; style-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
-	if r.Host != s.host {
+	normalizedHost, ok := s.normalizeRequestHost(r.Host)
+	if !ok || normalizedHost != s.expectedHost {
 		s.deny(w, r, http.StatusForbidden, "unexpected Host")
 		return
 	}
 	origin := r.Header.Get("Origin")
 	safeMethod := r.Method == http.MethodGet || r.Method == http.MethodHead
-	if (!safeMethod || origin != "") && origin != "http://"+s.host {
+	if (!safeMethod || origin != "") && origin != s.publicOrigin {
 		s.deny(w, r, http.StatusForbidden, "unexpected Origin")
 		return
+	}
+	if !safeMethod {
+		if fetchSite := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); fetchSite != "" && fetchSite != "same-origin" {
+			s.deny(w, r, http.StatusForbidden, "cross-site request rejected")
+			return
+		}
 	}
 	s.mux.ServeHTTP(w, r)
 }
@@ -135,6 +287,10 @@ func (s *Server) authenticate(r *http.Request) (session, string, bool) {
 }
 
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
+	if s.loginThrottled(time.Now()) {
+		s.deny(w, r, http.StatusTooManyRequests, "too many failed sign-in attempts; wait and retry")
+		return
+	}
 	var request struct {
 		Key string `json:"key"`
 	}
@@ -143,12 +299,14 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if subtle.ConstantTimeCompare([]byte(request.Key), []byte(s.key)) != 1 {
+		s.recordLoginFailure(time.Now())
 		s.deny(w, r, http.StatusUnauthorized, "invalid local sign-in key")
 		return
 	}
 	id := rand.Text()
 	current := session{CSRF: rand.Text(), until: time.Now().Add(12 * time.Hour)}
 	s.mu.Lock()
+	s.loginFails = nil
 	for key, value := range s.sessions {
 		if time.Now().After(value.until) {
 			delete(s.sessions, key)
@@ -166,8 +324,41 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	}
 	s.sessions[id] = current
 	s.mu.Unlock()
-	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: id, Path: "/api/v1", MaxAge: 12 * 60 * 60, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookie,
+		Value:    id,
+		Path:     "/api/v1",
+		MaxAge:   12 * 60 * 60,
+		HttpOnly: true,
+		Secure:   s.secureCookies,
+		SameSite: http.SameSiteStrictMode,
+	})
 	_ = JSON(w, http.StatusOK, current)
+}
+
+func (s *Server) loginThrottled(now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pruneLoginFailsLocked(now)
+	return len(s.loginFails) >= loginThrottleLimit
+}
+
+func (s *Server) recordLoginFailure(now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pruneLoginFailsLocked(now)
+	s.loginFails = append(s.loginFails, now)
+}
+
+func (s *Server) pruneLoginFailsLocked(now time.Time) {
+	cutoff := now.Add(-loginThrottleWin)
+	kept := s.loginFails[:0]
+	for _, ts := range s.loginFails {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	s.loginFails = kept
 }
 
 func (s *Server) deny(w http.ResponseWriter, r *http.Request, status int, message string) {

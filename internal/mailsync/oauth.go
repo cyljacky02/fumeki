@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -18,11 +19,12 @@ import (
 const requestedScopes = "openid profile offline_access https://graph.microsoft.com/Mail.Read"
 
 // DeviceAuth uses the Entra OAuth 2.0 device-code flow for a public client.
-// The access token and refresh token are stored together in the OS keychain.
+// The access token and refresh token are stored together through SecretStore.
 type DeviceAuth struct {
 	tenant   string
 	clientID string
 	cacheKey string
+	secrets  SecretStore
 	client   *http.Client
 	mu       sync.Mutex
 	cached   *credentials
@@ -47,15 +49,18 @@ type credentials struct {
 	Mailbox Mailbox   `json:"mailbox"`
 }
 
-func NewDeviceAuth(tenantID, clientID string) (*DeviceAuth, error) {
+func NewDeviceAuth(tenantID, clientID string, secrets SecretStore) (*DeviceAuth, error) {
 	tenantID, clientID = strings.ToLower(strings.TrimSpace(tenantID)), strings.ToLower(strings.TrimSpace(clientID))
 	if (tenantID != "organizations" && !isUUID(tenantID)) || !isUUID(clientID) {
 		return nil, &Failure{Kind: FailureNotConfigured}
 	}
+	if secrets == nil {
+		secrets = unavailableSecretStore{detail: "credential store is not configured"}
+	}
 	sum := sha256.Sum256([]byte(tenantID + "/" + clientID))
 	native := http.DefaultTransport.(*http.Transport).Clone()
 	native.Proxy = nil
-	return &DeviceAuth{tenant: tenantID, clientID: clientID, cacheKey: hex.EncodeToString(sum[:]), client: &http.Client{
+	return &DeviceAuth{tenant: tenantID, clientID: clientID, cacheKey: hex.EncodeToString(sum[:]), secrets: secrets, client: &http.Client{
 		Timeout: 25 * time.Second, Transport: native,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}, nil
@@ -88,8 +93,8 @@ func (a *DeviceAuth) login(ctx context.Context, show func(DevicePrompt), permit 
 	if show == nil {
 		return &Failure{Kind: FailureOAuth}
 	}
-	if !protectedCacheSupported() {
-		return &Failure{Kind: FailureKeychain}
+	if err := a.secrets.Check(ctx); err != nil {
+		return secretStoreFailure(err, "credential store unavailable")
 	}
 	var device struct {
 		Code     string `json:"device_code"`
@@ -152,7 +157,7 @@ func (a *DeviceAuth) login(ctx context.Context, show func(DevicePrompt), permit 
 				return err
 			}
 		}
-		return a.save(set)
+		return a.save(ctx, set)
 	}
 }
 
@@ -198,9 +203,12 @@ func (a *DeviceAuth) token(ctx context.Context) (*credentials, error) {
 		return nil, err
 	}
 	if a.cached == nil {
-		raw, err := protectedCacheRead(a.cacheKey)
+		raw, err := a.secrets.Load(ctx, a.cacheKey)
+		if errors.Is(err, ErrSecretNotFound) {
+			return nil, &Failure{Kind: FailureReauth}
+		}
 		if err != nil {
-			return nil, err
+			return nil, secretStoreFailure(err, "credential store read failed")
 		}
 		var set credentials
 		if json.Unmarshal(raw, &set) != nil || set.Access == "" || set.Refresh == "" || !isUUID(set.Mailbox.TenantID) || !isUUID(set.Mailbox.ID) || !validScopes(set.Scopes) || (a.tenant != "organizations" && a.tenant != set.Mailbox.TenantID) {
@@ -222,19 +230,20 @@ func (a *DeviceAuth) token(ctx context.Context) (*credentials, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := a.save(set); err != nil {
+	if err := a.save(ctx, set); err != nil {
 		return nil, err
 	}
 	return set, nil
 }
 
-func (a *DeviceAuth) save(set *credentials) error {
+func (a *DeviceAuth) save(ctx context.Context, set *credentials) error {
 	raw, err := json.Marshal(set)
 	if err != nil {
 		return &Failure{Kind: FailureKeychain}
 	}
-	if err := protectedCacheWrite(a.cacheKey, raw); err != nil {
-		return err
+	defer clear(raw)
+	if err := a.secrets.Save(ctx, a.cacheKey, raw); err != nil {
+		return secretStoreFailure(err, "credential store write failed")
 	}
 	a.cached = set
 	return nil

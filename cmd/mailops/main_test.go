@@ -1,0 +1,87 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/cyljacky02/fumeki/internal/store"
+)
+
+func TestDoctorWorksWithExplicitDataDirWhenHomeIsUnset(t *testing.T) {
+	// Containers running as an arbitrary UID frequently have HOME unset.
+	t.Setenv("HOME", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("MAILOPS_DATA_DIR", "")
+	dir := filepath.Join(t.TempDir(), "data")
+	var out bytes.Buffer
+	if err := run(context.Background(), []string{"doctor", "-data-dir", dir}, strings.NewReader(""), &out); err != nil {
+		t.Fatalf("doctor with unset HOME failed: %v\n%s", err, out.String())
+	}
+	var diag map[string]any
+	if err := json.Unmarshal(out.Bytes(), &diag); err != nil {
+		t.Fatalf("invalid doctor JSON: %v\n%s", err, out.String())
+	}
+	if diag["database"] != filepath.Join(dir, "mailops.sqlite") && !strings.HasSuffix(diag["database"].(string), string(filepath.Separator)+"mailops.sqlite") {
+		t.Fatalf("database path = %v", diag["database"])
+	}
+}
+
+func TestKeygenCreatesPrivateKeyOutsideDataDir(t *testing.T) {
+	root := t.TempDir()
+	dataDir := filepath.Join(root, "data")
+	keyPath := filepath.Join(root, "secrets", "cred.key")
+	var out bytes.Buffer
+	if err := run(context.Background(), []string{"keygen", "-data-dir", dataDir, "-out", keyPath}, strings.NewReader(""), &out); err != nil {
+		t.Fatalf("keygen failed: %v", err)
+	}
+	raw, err := store.ReadSecretFile(keyPath, dataDir, 256)
+	if err != nil {
+		t.Fatalf("ReadSecretFile: %v", err)
+	}
+	if len(strings.TrimSpace(string(raw))) != 64 {
+		t.Fatalf("generated key length = %d, want 64 hex chars", len(strings.TrimSpace(string(raw))))
+	}
+	// Must refuse generating inside dataDir.
+	if err := run(context.Background(), []string{"keygen", "-data-dir", dataDir, "-out", filepath.Join(dataDir, "bad.key")}, strings.NewReader(""), &out); err == nil {
+		t.Fatal("keygen allowed writing inside data directory")
+	}
+}
+
+func TestServeNonLoopbackRequiresLoginKeyFileOrExplicitPrintFlag(t *testing.T) {
+	root := t.TempDir()
+	dataDir := filepath.Join(root, "data")
+	var out bytes.Buffer
+	err := run(context.Background(), []string{"serve", "-data-dir", dataDir, "-listen", "0.0.0.0:0", "-public-origin", "http://127.0.0.1:10971"}, strings.NewReader(""), &out)
+	if err == nil || !strings.Contains(err.Error(), "login-key-file") {
+		t.Fatalf("non-loopback serve without login-key-file = %v, want fail-closed error", err)
+	}
+
+	// With a private login key file, serve starts and does NOT print the secret to stdout.
+	const secret = "super-secret-container-login-key-123456"
+	keyFile := filepath.Join(root, "login.key")
+	if err := store.WritePrivateNewFile(keyFile, dataDir, []byte(secret+"\n")); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel()
+	out.Reset()
+	if err := run(ctx, []string{"serve", "-data-dir", dataDir, "-listen", "0.0.0.0:0", "-public-origin", "https://mailops.internal", "-login-key-file", keyFile}, strings.NewReader(""), &out); err != nil {
+		t.Fatalf("serve with login key file failed: %v", err)
+	}
+	if strings.Contains(out.String(), secret) {
+		t.Fatalf("login key leaked to stdout: %q", out.String())
+	}
+	if !strings.Contains(out.String(), "https://mailops.internal") {
+		t.Fatalf("expected canonical public origin in stdout, got %q", out.String())
+	}
+	// Verify config.json round-trips via private file seam.
+	if _, err := os.Stat(filepath.Join(dataDir, "mailops.sqlite")); err != nil {
+		t.Fatalf("sqlite missing after serve: %v", err)
+	}
+}

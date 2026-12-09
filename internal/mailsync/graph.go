@@ -32,17 +32,24 @@ const (
 )
 
 // Failure excludes URLs, mail data, response bodies and upstream error strings.
+// Detail may hold only a static non-secret operational hint (for example how to
+// configure a credential store).
 type Failure struct {
 	Kind       FailureKind
 	Status     int
 	RetryAfter time.Duration
+	Detail     string
 }
 
 func (f *Failure) Error() string {
+	base := "graph: " + string(f.Kind)
 	if f.Status != 0 {
-		return fmt.Sprintf("graph: %s (HTTP %d)", f.Kind, f.Status)
+		base = fmt.Sprintf("%s (HTTP %d)", base, f.Status)
 	}
-	return "graph: " + string(f.Kind)
+	if f.Detail != "" {
+		return base + ": " + f.Detail
+	}
+	return base
 }
 
 func (f *Failure) Retryable() bool {

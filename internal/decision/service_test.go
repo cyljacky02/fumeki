@@ -104,7 +104,7 @@ func TestFinishedProviderRunIsPublishedAfterRestart(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	c := classificationFor(basis, "no_case", Review, "test response")
+	c := classificationFor(basis, "no_case", "test response")
 	if err := s.finishAttempt(ctx, basis.ID, "provider-config", time.Now(), "completed", processResult{}, c); err != nil {
 		t.Fatal(err)
 	}

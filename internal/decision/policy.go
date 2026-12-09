@@ -146,7 +146,7 @@ func validateResponse(data []byte, view candidateView, revisions []string) (Clas
 	if err := json.Unmarshal(data, &result); err != nil {
 		return Classification{}, errors.New("malformed result: invalid field types")
 	}
-	c := Classification{Kind: result.Kind, Disposition: Review, Reason: strings.TrimSpace(result.Reason), Issues: []Issue{}}
+	c := Classification{Kind: result.Kind, Reason: strings.TrimSpace(result.Reason), Issues: []Issue{}}
 	if c.Reason == "" || len(c.Reason) > 2048 {
 		return Classification{}, errors.New("result lacks a bounded reason")
 	}
@@ -156,8 +156,9 @@ func validateResponse(data []byte, view candidateView, revisions []string) (Clas
 			return Classification{}, errors.New("non-actionable result carries issues")
 		}
 		if result.Kind == "uncertain" {
-			c.Kind, c.Disposition = "unclassified", Deferred
+			c.Kind = "unclassified"
 		}
+		c.Disposition = eligibility(c.Kind)
 		return c, nil
 	case "actionable":
 		if len(result.Issues) == 0 {
@@ -207,6 +208,7 @@ func validateResponse(data []byte, view candidateView, revisions []string) (Clas
 		titles[key] = true
 		c.Issues = append(c.Issues, Issue{Slot: i + 1, Title: title, SystemID: issue.SystemID, OwnerID: issue.OwnerID, EvidenceIDs: issue.EvidenceIDs})
 	}
+	c.Disposition = eligibility(c.Kind)
 	return c, nil
 }
 
@@ -240,4 +242,16 @@ func requireObjectKeys(data []byte, expected ...string) error {
 		return errors.New("trailing JSON data")
 	}
 	return nil
+}
+
+// eligibility is the pure automation-eligibility step of the Go Policy Gate
+// (ADR 0001). M1 has no automation qualification (#20), so it never returns
+// Auto: classified outcomes go to Review and unclassified ones are Deferred.
+func eligibility(kind string) string {
+	switch kind {
+	case "actionable", "no_case", "excluded":
+		return Review
+	default:
+		return Deferred
+	}
 }

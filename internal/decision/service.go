@@ -155,7 +155,7 @@ func (s Service) Analyze(ctx context.Context, actor access.Actor, req Request) (
 	}
 	var terminal *Classification
 	if deferred != "" {
-		c := classificationFor(basis, "unclassified", Deferred, deferred)
+		c := classificationFor(basis, "unclassified", deferred)
 		terminal = &c
 	}
 	inserted, err := s.persistBasis(ctx, basis, terminal)
@@ -196,7 +196,7 @@ func (s Service) Analyze(ctx context.Context, actor access.Actor, req Request) (
 		}
 	}
 	if probe.Status != "READY" {
-		record = classificationFor(basis, "unclassified", Deferred, probe.Reason)
+		record = classificationFor(basis, "unclassified", probe.Reason)
 	} else {
 		prompt, err := renderPrompt(view, evidence)
 		if err != nil {
@@ -223,7 +223,7 @@ func (s Service) Analyze(ctx context.Context, actor access.Actor, req Request) (
 
 func finishAnalysis(basis Basis, view candidateView, r processResult) (string, Classification) {
 	failure := func(status, reason string) (string, Classification) {
-		return status, classificationFor(basis, "unclassified", Deferred, reason)
+		return status, classificationFor(basis, "unclassified", reason)
 	}
 	if r.err != nil {
 		switch {
@@ -268,7 +268,7 @@ func (s Service) Exclude(ctx context.Context, actor access.Actor, req Request, r
 	if err := renderBasis(&basis, candidateView{Systems: []registry.System{}}); err != nil {
 		return Classification{}, err
 	}
-	excluded := classificationFor(basis, "excluded", Review, reason)
+	excluded := classificationFor(basis, "excluded", reason)
 	if _, err := s.persistBasis(ctx, basis, &excluded); err != nil {
 		return Classification{}, err
 	}
@@ -469,7 +469,8 @@ func insertClassification(ctx context.Context, tx *sql.Tx, c Classification) err
 	return err
 }
 
-func classificationFor(basis Basis, kind, disposition, reason string) Classification {
+func classificationFor(basis Basis, kind, reason string) Classification {
+	disposition := eligibility(kind)
 	return Classification{BasisID: basis.ID, LogicalEmailID: basis.LogicalEmailID, MailboxID: basis.MailboxID, Kind: kind,
 		Disposition: disposition, Reason: reason, Issues: []Issue{}}
 }

@@ -1,0 +1,502 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8" />
+<title>Architecture review · fumeki / MailOps（規劃階段）</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<script type="module">
+  import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";
+  mermaid.initialize({ startOnLoad: true, theme: "neutral", securityLevel: "loose", flowchart: { htmlLabels: true } });
+</script>
+<style>
+  body { font-family: ui-sans-serif, system-ui, "PingFang TC", "Noto Sans TC", sans-serif; }
+  .seam { border-style: dashed !important; }
+  .deep { background: linear-gradient(135deg, #0f172a, #1e293b); color: #e2e8f0; }
+  .ghost { opacity: .45; }
+  .lbl { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
+  .diagram { min-height: 300px; }
+  pre.mermaid { background: transparent; }
+</style>
+</head>
+<body class="bg-stone-50 text-slate-900">
+<main class="max-w-6xl mx-auto px-6 py-12 space-y-12">
+
+<header class="space-y-4">
+  <p class="text-xs uppercase tracking-widest text-slate-500">fumeki · MailOps · 2026-12-09 · 規劃文件審查（尚無程式碼）</p>
+  <h1 class="font-serif text-4xl">Deepening opportunities in IMPLEMENTATION-SPEC §4</h1>
+  <p class="text-sm text-slate-600 max-w-3xl">審查對象：IMPLEMENTATION-SPEC.md §4 的 10 個 planned module，以及 tickets/01–16 所記錄的決策。沒有 commit history，因此依 M1–M3 會最早建立的 schema 及寫入路徑排序優先度。repo 內沒有 <code>docs/adr/</code>，衝突改以「規劃文件矛盾」標示。</p>
+  <div class="flex flex-wrap gap-4 text-xs text-slate-600 pt-2">
+    <span class="flex items-center gap-2"><span class="inline-block w-6 h-4 border border-slate-500 bg-white"></span>module</span>
+    <span class="flex items-center gap-2"><span class="inline-block w-6 h-4 border-2 border-dashed border-slate-500"></span>seam</span>
+    <span class="flex items-center gap-2"><span class="inline-block w-6 h-0.5 bg-red-600"></span>leak（跨 seam 洩漏）</span>
+    <span class="flex items-center gap-2"><span class="inline-block w-6 h-4 deep"></span>deep module</span>
+    <span class="flex items-center gap-2"><span class="inline-block w-6 h-4 border border-slate-300 bg-slate-100 ghost"></span>被吸收的內部細節</span>
+  </div>
+</header>
+
+<section class="rounded-xl border-2 border-indigo-500 bg-indigo-50 p-6 space-y-2">
+  <h2 class="font-serif text-2xl">Update · 2026-12-09 independent council results</h2>
+  <p class="text-sm">Each candidate was checked by two independent reviewers (gpt-6.2-sol, claude-fable-5-2) with prototype probes. Results: 7 adopt-modified, 2 rejected (candidates 7 and 8). Details and owner escalations E1–E5 are in <code>council/SUMMARY.md</code> and <code>council/arch-*/decision.md</code>. Each card below carries its verdict.</p>
+</section>
+<!-- Summary map -->
+<section class="rounded-xl border border-slate-200 bg-white p-6">
+  <h2 class="font-serif text-2xl mb-2">總覽：10 個 planned module → 6 個 deep module</h2>
+  <p class="text-sm text-slate-600 mb-4">下方各張卡片會分別說明這次重新切分的理由。左圖是 spec §4 原本的切法，右圖是提議的切法。</p>
+  <div class="grid md:grid-cols-2 gap-6">
+    <div class="rounded-lg border border-slate-200 p-4">
+      <p class="lbl text-slate-500 mb-2">Before · spec §4</p>
+      <pre class="mermaid">
+flowchart TB
+  Web --> Case & Decision & Governance & Registry & SLA & Evaluation
+  MailSync --> Evidence --> Jobs
+  Decision -->|Policy Gate 讀| Case & Registry & Evidence & Evaluation
+  Jobs -->|stale check 需懂各域版本| Case & Decision & SLA
+  Governance -.->|audit 寫進 Case tx| Case
+  SLA -.->|讀 Case 表| Case
+  Evaluation -.->|重建過去狀態| Case & Registry & Decision
+  linkStyle 15,16,17,18,19 stroke:#dc2626,stroke-width:2px
+      </pre>
+    </div>
+    <div class="rounded-lg border border-slate-200 p-4">
+      <p class="lbl text-slate-500 mb-2">After · 提議</p>
+      <pre class="mermaid">
+flowchart TB
+  Web["Web · 讀模型 + 指令轉送"]
+  MS["MailSync（含 Evidence）"]:::deep
+  DEC["Decision（純函式，含 EDE 執行）"]:::deep
+  CL["Case Ledger（唯一寫入路徑 + 雙時間事件史）"]:::deep
+  SLA["SLA Evaluator（純函式）"]:::deep
+  EV["Evaluation（重播 + 資格）"]:::deep
+  VC["Versioned Config（Registry / SLA Policy / Rule Set / Scope）"]:::deep
+  MS -->|Evidence Ready + Coverage| DEC
+  DEC -->|Proposal + Decision Basis| CL
+  Web --> CL
+  CL -->|History as-of| SLA & EV & Web
+  MS -->|Coverage| SLA
+  EV -->|重播呼叫| DEC
+  VC --> DEC & SLA & CL
+  classDef deep fill:#0f172a,color:#e2e8f0,stroke:#0f172a,stroke-width:3px
+      </pre>
+    </div>
+  </div>
+</section>
+
+<section id="candidates" class="space-y-10">
+
+<!-- 1 -->
+<article id="c1" class="rounded-xl border-2 border-emerald-600 bg-white p-6 space-y-4">
+  <div class="rounded border-l-4 border-emerald-600 bg-emerald-50 p-3 text-sm"><b>Council verdict (Adopt-modified):</b> deepen the existing Case module; do not create a new module. Add a per-aspect authority rule (source / confirmed): a version check alone let a fresh AI result overwrite a confirmed human decision. Case events ≠ audit rows (one merge = 2 events; 4 of 18 operations have no case event). The Policy Gate splits three ways.</div>
+  <div class="flex flex-wrap items-center gap-2">
+    <h2 class="font-serif text-2xl mr-2">1 · 將 Mail Case 寫入集中到 Case Ledger</h2>
+    <span class="px-2 py-0.5 rounded text-xs font-semibold bg-emerald-100 text-emerald-800">Strong</span>
+    <span class="px-2 py-0.5 rounded text-xs bg-slate-100 text-slate-700">in-process</span>
+  </div>
+  <p class="font-mono text-xs text-slate-600">IMPLEMENTATION-SPEC §4 Storage / Decision / Governance · R05–R07, R12 · tickets/07 Q78 Q80 · tickets/12 Q58 · tickets/13 Q27–28 · tickets/16 Q49 Q52 · tickets/05 Q72–Q75</p>
+  <div class="grid md:grid-cols-2 gap-6">
+    <div class="rounded-lg border border-slate-200 p-4 diagram">
+      <p class="lbl text-slate-500 mb-2">Before · 同一條 invariant 寫在五個地方</p>
+      <pre class="mermaid">
+flowchart LR
+  AI["Codex 結果"] --> PG["Decision · Policy Gate"]
+  PG --> J["Jobs · 版本比對 commit"]
+  UI["Web 人工操作"] --> C["Case · invariants"]
+  J --> C
+  C -.audit 同 tx.-> G["Governance · audit"]
+  C -.-> E["Case Event"]
+  C -.-> A["AI Prediction / Classification Record"]
+  C -.操作分類.-> EV["Evaluation · label"]
+  PG -.讀.-> C
+  linkStyle 4,5,6,7,8 stroke:#dc2626,stroke-width:2px
+      </pre>
+    </div>
+    <div class="rounded-lg border border-slate-200 p-4 diagram">
+      <p class="lbl text-slate-500 mb-2">After · 一個 deep module、一個 transaction</p>
+      <div class="flex flex-col items-center gap-3">
+        <div class="flex gap-3 text-xs"><span class="border border-slate-400 rounded px-2 py-1">Web 人工指令</span><span class="border border-slate-400 rounded px-2 py-1">Decision 提案（帶 Decision Basis）</span><span class="border border-slate-400 rounded px-2 py-1">EDE / Shadow</span></div>
+        <div class="text-slate-400">↓ ↓ ↓</div>
+        <div class="deep rounded-lg p-4 w-full border-4 border-slate-900">
+          <p class="lbl text-emerald-300 mb-2">Case Ledger</p>
+          <div class="grid grid-cols-2 gap-2 text-xs">
+            <span class="ghost border border-slate-500 rounded px-2 py-1">Data Access Scope 檢查</span>
+            <span class="ghost border border-slate-500 rounded px-2 py-1">basis 版本比對 → stale 拒收</span>
+            <span class="ghost border border-slate-500 rounded px-2 py-1">Policy Gate：禁自動結案／重開／合併</span>
+            <span class="ghost border border-slate-500 rounded px-2 py-1">冪等鍵（issue × Logical Email）</span>
+            <span class="ghost border border-slate-500 rounded px-2 py-1">Case Event = Audit Record 同列</span>
+            <span class="ghost border border-slate-500 rounded px-2 py-1">操作分類：預測／修正／事實變更／業務變更</span>
+          </div>
+        </div>
+        <div class="text-slate-400">↓ history as-of（event time × known time）</div>
+        <div class="flex gap-3 text-xs"><span class="border border-slate-400 rounded px-2 py-1">SLA</span><span class="border border-slate-400 rounded px-2 py-1">Dashboard / 佇列</span><span class="border border-slate-400 rounded px-2 py-1">Evaluation labels</span></div>
+      </div>
+    </div>
+  </div>
+  <p><b>Problem：</b>「過時 AI 結果不得覆寫人類決策」散在 Jobs、Decision 的 Policy Gate、Case 與 Governance。各份文件列出的待比對版本也不一致：spec 列 evidence/human/policy，Q58 另加 registry 與 ruleset。Case Event、Audit Record、AI Prediction 與 Classification Record 則是四份互相重疊的記錄。</p>
+  <p><b>Solution：</b>每一個業務變更都只經過 Case Ledger。它在同一個 transaction 內完成 scope 檢查、比對提案記錄的版本基準（basis）、執行 Policy Gate invariants、套用冪等鍵，並把 Case Event（即 audit）寫成雙時間事件：event time 加上 known time。Decision 只產生提案，不做 commit。</p>
+  <ul class="text-sm list-disc pl-6 grid md:grid-cols-2 gap-x-6">
+    <li>locality：stale 規則只寫在一個地方</li>
+    <li>interface 收斂成兩個動作：寫入指令、查詢歷史</li>
+    <li>stale 測試：讀 basis → 人工修改 → commit 被拒</li>
+    <li>Report Cutoff 改用 known time 過濾</li>
+    <li>修正追加為新事件，原始歷史保留</li>
+    <li>刪除 Governance 的 audit 寫入</li>
+  </ul>
+  <div class="rounded border border-amber-300 bg-amber-50 p-3 text-sm">⚠ 規劃文件矛盾：spec §4 把 Policy Gate 放在 Decision，07 Q78 則寫「Case 維持不變量；Go Policy 驗證建議」。建議 Decision 只負責「提案是否合法」，例如 ID、enum 與 evidence 引用；「能否套用到目前的案件」一律由 Ledger 判斷。</div>
+</article>
+
+<!-- 2 -->
+<article id="c2" class="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
+  <div class="rounded border-l-4 border-emerald-600 bg-emerald-50 p-3 text-sm"><b>Council verdict (Adopt-modified):</b> write the basis before calling Codex; provider runs get their own rows. Sampled double calls are rejected (they violate Q80 and do not cover narrowed rules). Holdout isolation belongs at the dataset interface and at request assembly, not in Decide.</div>
+  <div class="flex flex-wrap items-center gap-2">
+    <h2 class="font-serif text-2xl mr-2">2 · Decision 改為無副作用、凍結 Decision Basis</h2>
+    <span class="px-2 py-0.5 rounded text-xs font-semibold bg-emerald-100 text-emerald-800">Strong</span>
+    <span class="px-2 py-0.5 rounded text-xs bg-slate-100 text-slate-700">in-process</span>
+  </div>
+  <p class="font-mono text-xs text-slate-600">Spec §4 Decision / Evaluation · R04 R09 R10 · tickets/12 Q56 Q59 · tickets/14 lifecycle · tickets/07 Q80 · GLOSSARY 決策時點重播 / 已驗證標註</p>
+  <div class="grid md:grid-cols-2 gap-6">
+    <div class="rounded-lg border border-slate-200 p-4 diagram">
+      <p class="lbl text-slate-500 mb-2">Before · Evaluation 需要重建過去狀態</p>
+      <pre class="mermaid">
+flowchart LR
+  EV["Evaluation 重播"] -.重建當時 open cases.-> C[Case]
+  EV -.重建當時 registry.-> R[Registry]
+  EV -.呼叫內部.-> D["Decision 規則 + provider + gate"]
+  D --> J["Jobs commit"]
+  X["14 lifecycle · replay/shadow"] -.另一套重播.-> D
+  linkStyle 0,1,2,4 stroke:#dc2626,stroke-width:2px
+      </pre>
+    </div>
+    <div class="rounded-lg border border-slate-200 p-4 diagram">
+      <p class="lbl text-slate-500 mb-2">After · 同一個函式，換 ruleset 即可重播</p>
+      <pre class="mermaid">
+flowchart LR
+  B[("Decision Basis 凍結<br/>evidence rev · candidate cases<br/>registry ver · ruleset ver")]
+  B --> D["Decision<br/>Rules First → Codex fallback<br/>→ Proposal"]:::deep
+  D -->|live| CL[Case Ledger]
+  D -->|replay：current / candidate / AI-only| EV[Evaluation]
+  classDef deep fill:#0f172a,color:#e2e8f0,stroke-width:3px
+      </pre>
+    </div>
+  </div>
+  <p><b>Problem：</b>決策時點重播需要「當時的 evidence 與候選案件集」，但沒有任何 module 負責凍結這份輸入。Evaluation 因此只能回頭重建 Case 與 Registry 的過去狀態，形成跨 seam 洩漏。重播也同時出現在 Evaluation 和 EDE lifecycle 兩處。</p>
+  <p><b>Solution：</b>每次決策都把完整輸入凍結成 Decision Basis，掛在 Classification Record 上。Decision 本身只輸出 Proposal，不寫入任何資料。live、Shadow 與三向比較共用同一份 implementation，差別只在傳入的 ruleset 和 provider 模式。</p>
+  <ul class="text-sm list-disc pl-6 grid md:grid-cols-2 gap-x-6">
+    <li>leverage：一份 implementation 支援 live、Shadow 與 replay</li>
+    <li>holdout 隔離改由同一個 seam 把關</li>
+    <li>Verified Annotation 直接對應 basis</li>
+    <li>Ledger 的 stale 比對直接使用 basis</li>
+  </ul>
+  <div class="rounded border border-amber-300 bg-amber-50 p-3 text-sm">⚠ 需要決定：Rules First 會跳過規則已回答的欄位，所以 AI-only baseline 沒有歷史輸出可比，只能重新呼叫 Codex，結果不可重現、又消耗 quota。選項：(a) 對抽樣比例的決策同時保存 AI 全欄位輸出；(b) 接受重新呼叫並標示為非 deterministic。建議 (a)，在 M1 schema 就預留欄位。</div>
+</article>
+
+<!-- 3 -->
+<article id="c3" class="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
+  <div class="rounded border-l-4 border-emerald-600 bg-emerald-50 p-3 text-sm"><b>Council verdict (Adopt-modified):</b> evaluate each case on its own timeline (a union of merged histories erases breaches). Persist the obligation-transition log; otherwise fixing the evaluator rewrites history. Reminders live inside sla. Pause and correction semantics are already settled in the docs.</div>
+  <div class="flex flex-wrap items-center gap-2">
+    <h2 class="font-serif text-2xl mr-2">3 · SLA 改為純函式 evaluator</h2>
+    <span class="px-2 py-0.5 rounded text-xs font-semibold bg-emerald-100 text-emerald-800">Strong</span>
+    <span class="px-2 py-0.5 rounded text-xs bg-slate-100 text-slate-700">in-process</span>
+  </div>
+  <p class="font-mono text-xs text-slate-600">Spec §4 SLA · §6 · R08 R11 · tickets/06 Q44–Q47 · tickets/16 Q49 Q53 · A06</p>
+  <div class="grid md:grid-cols-2 gap-6">
+    <div class="rounded-lg border border-slate-200 p-4 diagram">
+      <p class="lbl text-slate-500 mb-3">Before · SLA 的 interface 幾乎和 implementation 一樣寬</p>
+      <div class="flex items-end gap-6 h-56">
+        <div class="flex flex-col items-center gap-1"><div class="w-24 h-44 border-2 border-red-500 bg-red-50 flex items-center justify-center text-xs text-center p-1">讀 Case 表、links、priority、lifecycle、merge/split、pause、policy ver、Sync 健康、Jobs</div><span class="lbl">interface</span></div>
+        <div class="flex flex-col items-center gap-1"><div class="w-24 h-52 border border-slate-500 bg-slate-100 flex items-center justify-center text-xs">計時</div><span class="lbl">implementation</span></div>
+      </div>
+      <p class="text-xs text-slate-500 mt-2">另有 reminders（去重、冷卻、升級）沒有歸屬任何 module。</p>
+    </div>
+    <div class="rounded-lg border border-slate-200 p-4 diagram">
+      <p class="lbl text-slate-500 mb-3">After · 窄 interface、厚 implementation</p>
+      <div class="flex items-end gap-6 h-56">
+        <div class="flex flex-col items-center gap-1"><div class="w-24 h-14 border-2 border-emerald-600 bg-emerald-50 flex items-center justify-center text-xs text-center p-1">事件史 + 政策版本 + coverage + asOf</div><span class="lbl">interface</span></div>
+        <div class="flex flex-col items-center gap-1"><div class="w-28 h-52 deep rounded flex flex-col justify-center gap-1 p-2 text-[10px]"><span>日曆 / 假日</span><span>first response</span><span>follow-up 移動</span><span>暫停 / 延期</span><span>reopen / merge / split</span><span>breach 保留</span><span>unknown 分流</span></div><span class="lbl">implementation</span></div>
+      </div>
+      <p class="text-xs text-slate-500 mt-2">輸出：到期時間、是否已滿足、breach、unknown，以及原因。Reminders 由這份輸出衍生。</p>
+    </div>
+  </div>
+  <p><b>Problem：</b>SLA 需要讀取 Case、Decision、Sync 與 Governance 的內部狀態才算得出結果。§6 的範例本質上是一張表格測試，但如果 SLA 直接讀 Case 表，就做不成表格測試。</p>
+  <p><b>Solution：</b>SLA 改為純函式：輸入是 Case Ledger 的事件史、SLA Policy Version、Observation Coverage 與時鐘，輸出是 obligations 清單。Reminder 另外用一個很小的狀態 module 處理去重與冷卻。</p>
+  <ul class="text-sm list-disc pl-6 grid md:grid-cols-2 gap-x-6">
+    <li>§6 範例可以直接寫成表格測試</li>
+    <li>不需要 fixture 或資料庫</li>
+    <li>locality：時間運算集中在一處</li>
+    <li>Dashboard 的 SLA 數字與這裡同源</li>
+  </ul>
+  <div class="rounded border border-amber-300 bg-amber-50 p-3 text-sm">⚠ 規劃文件矛盾，需要先釐清兩點。(1) 暫停到底停什麼：06 Q46 寫「暫停內部處理／解決計時」，§6 與 16 Q53 卻寫「兩種義務都不停」，結果 Tracking Pause 沒有任何可停的時鐘。(2) 人工更正某封回覆是否有效之後，歷史 breach 會不會出現或消失：§6 寫「breach 不重設」，13 Q27 寫「人工修正具權威」。建議用雙時間模型解決：當時已知的結果維持不變，修正後的結果另存為修正版本。</div>
+</article>
+
+<!-- 4 -->
+<article id="c4" class="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
+  <div class="rounded border-l-4 border-emerald-600 bg-emerald-50 p-3 text-sm"><b>Council verdict (Adopt-modified):</b> 4.3 refuted: sync coverage is necessary but not sufficient (private replies, untriaged mail, late delivery). M1 needs append-only sync_round / scope_version.</div>
+  <div class="flex flex-wrap items-center gap-2">
+    <h2 class="font-serif text-2xl mr-2">4 · 由 MailSync 統一回答 Observation Coverage</h2>
+    <span class="px-2 py-0.5 rounded text-xs font-semibold bg-emerald-100 text-emerald-800">Strong</span>
+    <span class="px-2 py-0.5 rounded text-xs bg-slate-100 text-slate-700">in-process</span>
+  </div>
+  <p class="font-mono text-xs text-slate-600">GLOSSARY 觀測邊界 / 同步缺口 / SLA 資料涵蓋率 · tickets/15 Q41 · tickets/05 Q70 Q74 · tickets/06 Q44 · tickets/16 Q49 · tickets/12 Q55</p>
+  <div class="grid md:grid-cols-2 gap-6">
+    <div class="rounded-lg border border-slate-200 p-4 diagram">
+      <p class="lbl text-slate-500 mb-2">Before · 三份各自實作的三值邏輯</p>
+      <pre class="mermaid">
+flowchart LR
+  S[SLA] -.讀 checkpoint/gap 表.-> M[(MailSync 表)]
+  D[Dashboard] -.讀 checkpoint/gap 表.-> M
+  E[Evaluation] -.讀 checkpoint/gap 表.-> M
+  S --> s1["自己判斷 unknown?"]
+  D --> d1["自己判斷 unknown?"]
+  E --> e1["自己判斷 unknown?"]
+  linkStyle 0,1,2 stroke:#dc2626,stroke-width:2px
+      </pre>
+    </div>
+    <div class="rounded-lg border border-slate-200 p-4 diagram">
+      <p class="lbl text-slate-500 mb-2">After · 單一 coverage 查詢</p>
+      <pre class="mermaid">
+flowchart LR
+  M["MailSync<br/>folder · 時段 · 範圍變更史<br/>→ 已觀測 / 缺口 / 邊界外"]:::deep
+  M --> S[SLA] & D[Dashboard] & E[Evaluation] & DEC[Decision]
+  classDef deep fill:#0f172a,color:#e2e8f0,stroke-width:3px
+      </pre>
+    </div>
+  </div>
+  <p><b>Problem：</b>「unknown 不是 negative」是本產品最核心的語意，但目前沒有 module 能回答「這個 folder 集合在這段時間內是否被完整觀測」。scope 變更與 baseline 的歷史更是沒人記錄。</p>
+  <p><b>Solution：</b>由 MailSync 提供唯一的 coverage 查詢，涵蓋觀測範圍的變更歷史、缺口與重新 baseline 的紀錄。SLA、Dashboard 與 Evaluation 只使用查詢結果，不讀 Sync 的資料表。</p>
+  <ul class="text-sm list-disc pl-6 grid md:grid-cols-2 gap-x-6">
+    <li>locality：三值邏輯只有一份</li>
+    <li>SLA Coverage 的分母從同一處取得</li>
+    <li>A02 與 A06 的 unknown 測試走同一個 interface</li>
+  </ul>
+</article>
+
+<!-- 5 -->
+<article id="c5" class="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
+  <div class="rounded border-l-4 border-emerald-600 bg-emerald-50 p-3 text-sm"><b>Council verdict (Adopt-modified):</b> keep the transport + token-source seam (kiota retry swallows 429, so use plain net/http). Do not merge Evidence: MailSync owns the Mailbox Item, Evidence owns the Logical Email. Abort is injected with a storage TEMP TRIGGER.</div>
+  <div class="flex flex-wrap items-center gap-2">
+    <h2 class="font-serif text-2xl mr-2">5 · MailSync 吸收 Evidence 寫入，seam 下移到 HTTP transport</h2>
+    <span class="px-2 py-0.5 rounded text-xs font-semibold bg-emerald-100 text-emerald-800">Strong</span>
+    <span class="px-2 py-0.5 rounded text-xs bg-slate-100 text-slate-700">ports &amp; adapters</span>
+  </div>
+  <p class="font-mono text-xs text-slate-600">Spec §1（禁止 mocked Graph）· §4 MailSync / Evidence / Storage · §5 TARGETED · tickets/05 Q73 Q74 Q76 · A03 A05</p>
+  <div class="grid md:grid-cols-2 gap-6">
+    <div class="rounded-lg border border-slate-200 p-4 diagram">
+      <p class="lbl text-slate-500 mb-2">Before · 一頁的 transaction 橫跨三個 module</p>
+      <div class="space-y-2 text-xs">
+        <div class="h-10 border-l-4 border-slate-400 bg-slate-50 flex items-center px-3">MailSync · checkpoint</div>
+        <div class="h-10 border-l-4 border-red-500 bg-red-50 flex items-center px-3">共享 *sql.Tx 傳遞 →</div>
+        <div class="h-10 border-l-4 border-slate-400 bg-slate-50 flex items-center px-3">Evidence · Mailbox Item / Logical Email</div>
+        <div class="h-10 border-l-4 border-red-500 bg-red-50 flex items-center px-3">共享 *sql.Tx 傳遞 →</div>
+        <div class="h-10 border-l-4 border-slate-400 bg-slate-50 flex items-center px-3">Jobs · 待處理任務</div>
+        <div class="h-10 border-l-4 border-amber-500 bg-amber-50 flex items-center px-3">429 / 410 / 401 / crash：沒有合規的注入點</div>
+      </div>
+    </div>
+    <div class="rounded-lg border border-slate-200 p-4 diagram">
+      <p class="lbl text-slate-500 mb-2">After · 一層厚 module，加上兩個 adapter</p>
+      <div class="space-y-2 text-xs">
+        <div class="h-28 deep rounded border-l-8 border-emerald-500 flex flex-col justify-center px-3 gap-1"><span class="lbl text-emerald-300">MailSync（含 Evidence 身分與 provenance）</span><span>一輪同步 → 已 commit 的頁面與 checkpoint · folder 移動對帳 · coverage</span></div>
+        <div class="h-8 border-2 border-dashed border-slate-500 flex items-center justify-center">seam：HTTP transport + Token source</div>
+        <div class="flex gap-2"><div class="flex-1 h-14 border border-slate-500 flex items-center justify-center text-center">adapter 1：真實 Graph</div><div class="flex-1 h-14 border border-slate-500 flex items-center justify-center text-center">adapter 2：包住真實 Graph 的故障注入層（429 / 410 / 401 / abort）</div></div>
+      </div>
+    </div>
+  </div>
+  <p><b>Problem：</b>Live-first 原則禁止 mocked Graph，但 TARGETED 測試必須能重現 429、410、token 過期與中途 crash。另外，一頁同步的原子 transaction 被拆在三個 module，因此找不到單一的 abort 注入點。</p>
+  <p><b>Solution：</b>把 Evidence 的身分與寫入併入 MailSync，讓一頁同步只在一個 module 內完成 commit。testing seam 放在 HTTP transport 與 token source：真實 Graph 加上一層故障注入。測試仍呼叫真實 Graph，所以這不是 fake Graph。</p>
+  <ul class="text-sm list-disc pl-6 grid md:grid-cols-2 gap-x-6">
+    <li>有兩個 adapter，seam 是真的</li>
+    <li>符合 no-mock 原則</li>
+    <li>locality：checkpoint 與 dedup 在同一處</li>
+    <li>刪除共享 transaction 的傳遞</li>
+  </ul>
+</article>
+
+<!-- 6 -->
+<article id="c6" class="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
+  <div class="rounded border-l-4 border-emerald-600 bg-emerald-50 p-3 text-sm"><b>Council verdict (Adopt-modified):</b> typed task functions over one private runner; the fault seam is a stub executable. ⚠ Codex has no supported tool-free mode (openai/codex#58662), so owner decision E1 is needed.</div>
+  <div class="flex flex-wrap items-center gap-2">
+    <h2 class="font-serif text-2xl mr-2">6 · Provider 只留一個 seam：Codex Runner</h2>
+    <span class="px-2 py-0.5 rounded text-xs font-semibold bg-emerald-100 text-emerald-800">Strong</span>
+    <span class="px-2 py-0.5 rounded text-xs bg-slate-100 text-slate-700">ports &amp; adapters</span>
+  </div>
+  <p class="font-mono text-xs text-slate-600">Spec §4 Provider seam · tickets/11 Q22–Q24 · tickets/07 Q82 · tickets/02 Q65 · MAP Round 6</p>
+  <div class="grid md:grid-cols-2 gap-6">
+    <div class="rounded-lg border border-slate-200 p-4 diagram">
+      <p class="lbl text-slate-500 mb-2">Before · 三個 interface，只有一個 adapter</p>
+      <div class="grid grid-cols-3 gap-2 text-xs text-center">
+        <div class="border-2 border-dashed border-slate-500 p-2">GenerativeProvider</div>
+        <div class="border-2 border-dashed border-slate-500 p-2">DecisionProvider</div>
+        <div class="border-2 border-dashed border-slate-400 p-2 ghost">future API seam</div>
+        <div class="col-span-2 border border-slate-600 p-2">Codex CLI（唯一 adapter）</div>
+        <div class="border border-red-400 bg-red-50 p-2">0 個 adapter</div>
+        <div class="col-span-3 border border-amber-400 bg-amber-50 p-2">規則候選生成：第三種用途，兩個 interface 都放不進去</div>
+      </div>
+    </div>
+    <div class="rounded-lg border border-slate-200 p-4 diagram">
+      <p class="lbl text-slate-500 mb-2">After · 一個 interface，兩個 adapter</p>
+      <div class="space-y-2 text-xs text-center">
+        <div class="deep rounded p-3">Codex Runner：task + schema + 不可信輸入 → 已驗證輸出 + provenance<br/><span class="opacity-60">timeout · cancel · 並行=1 · 隔離 · schema 驗證</span></div>
+        <div class="border-2 border-dashed border-slate-500 p-1">seam</div>
+        <div class="grid grid-cols-2 gap-2"><div class="border border-slate-600 p-2">Codex CLI</div><div class="border border-slate-600 p-2">腳本化故障 runner（timeout / 格式錯誤 / injection）</div></div>
+      </div>
+    </div>
+  </div>
+  <p><b>Problem：</b>Generative 與 Decision 兩種能力都由同一次 Codex 呼叫實現，seam 是假設出來的。各文件對 mock 的說法也不一致。</p>
+  <p><b>Solution：</b>不同用途以 task 區分，不再以 interface 區分。保留一個 Runner seam，並明確指定第二個 adapter 為「必要故障測試用 runner」。</p>
+  <ul class="text-sm list-disc pl-6 grid md:grid-cols-2 gap-x-6">
+    <li>刪除兩個假設的 seam</li>
+    <li>schema 驗證只寫一份</li>
+    <li>A05 與 A10 的故障測試有了入口</li>
+  </ul>
+</article>
+
+<!-- 7 -->
+<article id="c7" class="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
+  <div class="rounded border-l-4 border-red-600 bg-red-50 p-3 text-sm"><b>Council verdict (Rejected):</b> a generic core met only 4 of 15 requirements. Keep only version-reference columns, append-only Registry revisions and a Version Manifest.</div>
+  <div class="flex flex-wrap items-center gap-2">
+    <h2 class="font-serif text-2xl mr-2">7 · 用 Versioned Config 統一版本 lifecycle</h2>
+    <span class="px-2 py-0.5 rounded text-xs font-semibold bg-amber-100 text-amber-800">Worth exploring</span>
+    <span class="px-2 py-0.5 rounded text-xs bg-slate-100 text-slate-700">in-process</span>
+  </div>
+  <p class="font-mono text-xs text-slate-600">R06 R09 R12 · tickets/14 lifecycle · tickets/16 Q51 Q53 · tickets/12 Q61 · §5 版本記錄（registry / rule / policy）</p>
+  <div class="grid md:grid-cols-2 gap-6">
+    <div class="rounded-lg border border-slate-200 p-4 diagram">
+      <p class="lbl text-slate-500 mb-2">Before · 四套平行的 lifecycle</p>
+      <pre class="mermaid">
+flowchart TB
+  subgraph s1["SLA Policy"]
+  a1[草稿] --> a2[預覽] --> a3[核准] --> a4[生效]
+  end
+  subgraph s2["Rule Set"]
+  b1[draft] --> b2[validated] --> b3[replay/shadow] --> b4[approved] --> b5[active] --> b6[rollback]
+  end
+  subgraph s3["Registry"]
+  c1["CRUD（無版本）"]
+  end
+  subgraph s4["自動化資格"]
+  d1["無 owner"]
+  end
+      </pre>
+    </div>
+    <div class="rounded-lg border border-slate-200 p-4 diagram">
+      <p class="lbl text-slate-500 mb-2">After · 一套 lifecycle，加上各自的 payload 驗證</p>
+      <pre class="mermaid">
+flowchart LR
+  L["Versioned Config<br/>draft → validate → preview/replay<br/>→ approve → effective → rollback<br/>不可變版本 · 原子切換 · audit"]:::deep
+  L --- p1[SLA Policy] & p2[Rule Set] & p3[System Registry] & p4[Mail Scope] & p5[Automation Qualification]
+  classDef deep fill:#0f172a,color:#e2e8f0,stroke-width:3px
+      </pre>
+    </div>
+  </div>
+  <p><b>Problem：</b>每筆驗收紀錄都要記下 registry、rule 與 policy 的版本，但 Registry 根本沒有版本設計。自動化資格沒有 owner。SLA Policy 的版本歸屬也有兩種寫法：§4 給 SLA，R12 給 Governance。</p>
+  <p><b>Solution：</b>把核准、生效與回滾的 lifecycle 收進同一個 module，各類設定只提供自己的 payload 驗證與預覽方式。Registry 由此取得版本，Decision Basis（候選 2）也能引用這些版本。</p>
+  <ul class="text-sm list-disc pl-6 grid md:grid-cols-2 gap-x-6">
+    <li>leverage：一套 lifecycle，五種 payload</li>
+    <li>rollback 只需測一次</li>
+    <li>Registry 不再是 shallow CRUD</li>
+  </ul>
+  <div class="rounded border border-amber-300 bg-amber-50 p-3 text-sm">⚠ spec §4 寫「不要建置通用抽象平台」。這裡至少有四個真實的 payload，可以說明這個 seam 值得存在。但如果實作時發現各 payload 的 lifecycle 差異很大，就應該退回各自實作。</div>
+</article>
+
+<!-- 8 -->
+<article id="c8" class="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
+  <div class="rounded border-l-4 border-red-600 bg-red-50 p-3 text-sm"><b>Council verdict (Rejected as framed):</b> an in-place simulated flag corrupted live counts. Replaced by an egress guard, provisional facts / would-auto dispositions, and a restore startup state.</div>
+  <div class="flex flex-wrap items-center gap-2">
+    <h2 class="font-serif text-2xl mr-2">8 · Shadow 收斂為單點判定的 Effect Mode</h2>
+    <span class="px-2 py-0.5 rounded text-xs font-semibold bg-amber-100 text-amber-800">Worth exploring</span>
+    <span class="px-2 py-0.5 rounded text-xs bg-slate-100 text-slate-700">in-process</span>
+  </div>
+  <p class="font-mono text-xs text-slate-600">GLOSSARY 影子模式 · Spec §1 · tickets/02 Live-first 修訂 · tickets/10 Round 4（outbox）· tickets/16 Q54 · tickets/07 Q83 Q85 · tickets/06 Q47</p>
+  <div class="grid md:grid-cols-2 gap-6">
+    <div class="rounded-lg border border-slate-200 p-4 diagram">
+      <p class="lbl text-slate-500 mb-2">Before · Shadow 旗標貫穿每個 module</p>
+      <pre class="mermaid">
+flowchart LR
+  F{{Shadow flag}} -.-> D[Decision] & C[Case] & S["SLA 提醒"] & R["Rule lifecycle"] & DB[Dashboard] & RS["Restore 模式"]
+  O["outbox / 外部 effect port<br/>MVP 0 個 adapter"]:::ghost
+  classDef ghost fill:#fee2e2,stroke:#dc2626
+      </pre>
+    </div>
+    <div class="rounded-lg border border-slate-200 p-4 diagram">
+      <p class="lbl text-slate-500 mb-2">After · 只在兩處判定</p>
+      <pre class="mermaid">
+flowchart LR
+  CL["Case Ledger<br/>每筆事件標記 real / simulated"]:::deep
+  RT["Runtime mode<br/>normal / restored-readonly"]:::deep
+  RS["Rule Set 狀態 shadow / active<br/>（Versioned Config）"] --> CL
+  RT --> CL
+  CL --> X["下游只看事件標記"]
+  classDef deep fill:#0f172a,color:#e2e8f0,stroke-width:3px
+      </pre>
+    </div>
+  </div>
+  <p><b>Problem：</b>MVP 沒有任何外部 effect（不寄信、不寫 Outlook、不接 Aigile），但 Shadow 仍被規劃成貫穿所有 module 的旗標，outbox seam 也還沒被正式撤銷。GLOSSARY 寫「不對正式案件生效」，spec 寫「真實本地紀錄保留」，兩者互相矛盾。</p>
+  <p><b>Solution：</b>MVP 的 Shadow 只剩兩個意思：一是 rule 的 shadow 狀態，二是尚未取得資格的自動決策被標記為 simulated。這個判定只在 Case Ledger 寫入時做一次，同時刪除 outbox seam。</p>
+  <ul class="text-sm list-disc pl-6 grid md:grid-cols-2 gap-x-6">
+    <li>刪除沒有 adapter 的 effect seam</li>
+    <li>A10 的 Shadow 測試只需打一個 interface</li>
+    <li>可順便修正 GLOSSARY 的定義</li>
+  </ul>
+</article>
+
+<!-- 9 -->
+<article id="c9" class="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
+  <div class="rounded border-l-4 border-emerald-600 bg-emerald-50 p-3 text-sm"><b>Council verdict (Adopt-modified):</b> about 12 packages (7 verticals + store / jobs / access / audit kernels + edge). Registry stays; the transaction mechanism goes to the store kernel.</div>
+  <div class="flex flex-wrap items-center gap-2">
+    <h2 class="font-serif text-2xl mr-2">9 · 合併或刪除 shallow module：Governance、Registry、Jobs/storage</h2>
+    <span class="px-2 py-0.5 rounded text-xs font-semibold bg-slate-200 text-slate-700">Speculative</span>
+    <span class="px-2 py-0.5 rounded text-xs bg-slate-100 text-slate-700">in-process</span>
+  </div>
+  <p class="font-mono text-xs text-slate-600">Spec §4 · tickets/07 Q78（「storage 集中交易」）· tickets/16 Q51 Q52 · B6 / B7 / B8</p>
+  <div class="grid md:grid-cols-2 gap-6">
+    <div class="rounded-lg border border-slate-200 p-4 diagram">
+      <p class="lbl text-slate-500 mb-2">Before · deletion test</p>
+      <table class="text-xs w-full">
+        <tr class="border-b"><th class="text-left py-1">module</th><th class="text-left">刪除後的結果</th></tr>
+        <tr class="border-b"><td class="py-1">Governance · audit</td><td class="text-red-600">移到 Case 的 tx（只是搬家）</td></tr>
+        <tr class="border-b"><td class="py-1">Governance · scope</td><td class="text-red-600">由 Case、Registry、Evidence 呼叫（只是搬家）</td></tr>
+        <tr class="border-b"><td class="py-1">Registry</td><td class="text-red-600">CRUD（只是搬家）</td></tr>
+        <tr class="border-b"><td class="py-1">Jobs/storage</td><td class="text-red-600">共享 *sql.Tx（只是搬家）</td></tr>
+        <tr><td class="py-1">SLA / MailSync / Decision</td><td class="text-emerald-700">複雜度會散到各呼叫端（保留）</td></tr>
+      </table>
+    </div>
+    <div class="rounded-lg border border-slate-200 p-4 diagram">
+      <p class="lbl text-slate-500 mb-2">After · 各部分的去向</p>
+      <div class="space-y-2 text-xs">
+        <div class="border border-slate-400 p-2">audit → Case Ledger 的事件（候選 1）</div>
+        <div class="border border-slate-400 p-2">scope → 一個純判定函式，由 Ledger 與讀模型呼叫</div>
+        <div class="border border-slate-400 p-2">Registry → Versioned Config 的 payload（候選 7）</div>
+        <div class="border border-slate-400 p-2">Jobs → 只保留 lease、retry 與 needs_attention 的小型 runner；交易由各 deep module 自己負責</div>
+      </div>
+    </div>
+  </div>
+  <p><b>Problem：</b>依目前 §4 的切法，四個 planned module 通過不了 deletion test：刪掉後複雜度只是換個地方，沒有集中。</p>
+  <p><b>Solution：</b>讓這四者的內容分別併入候選 1、5、7 的 deep module，module 數量從 10 降到 6。這張卡片依賴前面幾張卡片的決定。</p>
+  <ul class="text-sm list-disc pl-6 grid md:grid-cols-2 gap-x-6">
+    <li>減少 import 方向的混亂</li>
+    <li>scope 測試直接呼叫函式</li>
+  </ul>
+</article>
+
+</section>
+
+<section class="rounded-xl border border-slate-200 bg-white p-6 space-y-3">
+  <h2 class="font-serif text-2xl">規劃文件矛盾（建議在 M1 schema 定案前修正）</h2>
+  <ol class="text-sm list-decimal pl-6 space-y-1">
+    <li>Shadow 的定義：GLOSSARY 寫「不對正式案件生效」，Spec §1 與 12 Q58（「Shadow only simulates external operational effects」）則寫「真實本地紀錄保留」。建議修 GLOSSARY → 見候選 8</li>
+    <li>SLA Policy 版本的 owner：§4 寫 SLA，R12 與 16 Q53 寫 Governance → 見候選 7</li>
+    <li>stale 檢查要比對哪些版本：§4 與 07 Q80 的清單，跟 12 Q58（另含 registry 與 ruleset）不同 → 見候選 1 與 2</li>
+    <li>重播的 owner：§4 寫 Evaluation，14 lifecycle 與 07 Q80 寫 rule replay job → 見候選 2</li>
+    <li>暫停的語意：06 第 34 行已部分調和（Q46 的「可暫停計時」不是第四個 SLA；暫停不停止首次回覆與追蹤時限），但暫停實際停止的對象仍未定義 → 見候選 3</li>
+    <li>保留歷史還是人工修正優先：§6 與 06 Q44，跟 13 Q27 與 12 Round 7 → 改用雙時間事件（候選 1 與 3）</li>
+    <li>Mock 的措辭：MAP Round 6、11 Q24、02 Q65、08 R15、§1 各有不同說法 → 見候選 6</li>
+    <li>10 Round 4 的 outbox 與 Docker Compose 只標為「建議而非已確認」，但從未被明確撤銷 → 見候選 8</li>
+  </ol>
+</section>
+
+<section id="top-recommendation" class="rounded-xl deep p-8 space-y-3">
+  <p class="lbl text-emerald-300">Top recommendation</p>
+  <h2 class="font-serif text-3xl"><a href="#c1" class="underline decoration-emerald-400">候選 1 · Case Ledger</a>，搭配 <a href="#c2" class="underline decoration-emerald-400">候選 2 · Decision Basis</a></h2>
+  <p class="text-slate-300 max-w-3xl">M1 就會建立 SQLite schema，而且一開始就有 AI 寫入與人工修正。「唯一寫入路徑加雙時間事件」與「凍結的決策基準」決定了案件、audit、label 與 SLA 的資料形狀，之後要改代價最高，現在改成本最低。候選 3、4、8、9 都以這兩項為前提。</p>
+</section>
+
+</main>
+</body>
+</html>

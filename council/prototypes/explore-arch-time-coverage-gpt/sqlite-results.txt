@@ -1,0 +1,26 @@
+as_of           world           local_scan  scan_result  folder_only  counterexample_oracle
+-----  -----------------------  ----------  -----------  -----------  ---------------------
+   14  01_closed_path_no_reply  Inbox+Sent  complete     breach       breach
+   14  02_colleague_private     Inbox+Sent  complete     breach       unknown
+   14  03_routed_to_unselected  Inbox+Sent  complete     breach       unknown
+   14  04_unprocessed_copy      Inbox+Sent  complete     breach       unknown
+   14  05_delayed_delivery      Inbox+Sent  complete     breach       unknown
+   16  01_closed_path_no_reply  Inbox+Sent  complete     breach       breach
+   16  02_colleague_private     Inbox+Sent  complete     breach       unknown
+   16  03_routed_to_unselected  Inbox+Sent  complete     breach       unknown
+   16  04_unprocessed_copy      Inbox+Sent  complete     breach       unknown
+   16  05_delayed_delivery      Inbox+Sent  complete     breach       satisfied
+distinct_observable_inputs
+--------------------------
+                         1
+known_at  folder  begin  end   state
+--------  ------  -----  ---  --------
+      13  Inbox       9   11  observed
+      13  Inbox      11   13  gap
+      13  Sent        9   13  outside
+      15  Inbox       9   11  observed
+      15  Inbox      11   13  gap
+      15  Sent        9   13  outside
+unqualified_histories  satisfaction_outcomes
+---------------------  ---------------------
+                    1                      2

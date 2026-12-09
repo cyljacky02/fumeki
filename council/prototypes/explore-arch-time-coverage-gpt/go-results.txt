@@ -1,0 +1,37 @@
+=== RUN   TestSection6
+=== RUN   TestSection6/initial
+=== RUN   TestSection6/ack
+=== RUN   TestSection6/effective-request-case-A
+=== RUN   TestSection6/progress
+=== RUN   TestSection6/approved-extension
+=== RUN   TestSection6/pause-resume-after-breach
+=== RUN   TestSection6/same-email-no-supported-reply-for-case-B
+=== RUN   TestSection6/evidence-gap
+=== RUN   TestSection6/reimport-idempotent
+=== RUN   TestSection6/closed
+=== RUN   TestSection6/reopen-fresh-follow-up
+--- PASS: TestSection6 (0.00s)
+    --- PASS: TestSection6/initial (0.00s)
+    --- PASS: TestSection6/ack (0.00s)
+    --- PASS: TestSection6/effective-request-case-A (0.00s)
+    --- PASS: TestSection6/progress (0.00s)
+    --- PASS: TestSection6/approved-extension (0.00s)
+    --- PASS: TestSection6/pause-resume-after-breach (0.00s)
+    --- PASS: TestSection6/same-email-no-supported-reply-for-case-B (0.00s)
+    --- PASS: TestSection6/evidence-gap (0.00s)
+    --- PASS: TestSection6/reimport-idempotent (0.00s)
+    --- PASS: TestSection6/closed (0.00s)
+    --- PASS: TestSection6/reopen-fresh-follow-up (0.00s)
+=== RUN   TestCalendar
+    sla_test.go:195: calendar first=2026-03-10T12:00:00-04:00 follow=2026-03-10T16:00:00-04:00
+--- PASS: TestCalendar (0.00s)
+=== RUN   TestCorrectionSameBusinessTime
+=== RUN   TestCorrectionSameBusinessTime/ack-to-effective
+    sla_test.go:215: 14:00 as of cutoff 14:00=breached, restated at cutoff 17:00=satisfied
+=== RUN   TestCorrectionSameBusinessTime/effective-to-ack
+    sla_test.go:215: 14:00 as of cutoff 14:00=satisfied, restated at cutoff 17:00=breached
+--- PASS: TestCorrectionSameBusinessTime (0.00s)
+    --- PASS: TestCorrectionSameBusinessTime/ack-to-effective (0.00s)
+    --- PASS: TestCorrectionSameBusinessTime/effective-to-ack (0.00s)
+PASS
+ok  	command-line-arguments	0.339s

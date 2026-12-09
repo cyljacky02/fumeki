@@ -1,0 +1,18 @@
+#!/bin/sh
+# Stand-in for the `codex` binary. Mode comes from FAKE_MODE. Accepts the same argv shape as
+# `codex exec --json ... --output-schema F -o OUT -` and reads the prompt from stdin.
+out=""
+while [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift;; esac; shift; done
+cat >/dev/null
+echo '{"type":"thread.started","thread_id":"t-1"}'
+case "$FAKE_MODE" in
+  ok)        echo '{"system_id":"SYS-2","evidence_ids":["E1"]}' >"$out";;
+  malformed) echo 'Sure! Here is the JSON you asked for: {system_id: SYS-2' >"$out";;
+  injected)  echo '{"system_id":"SYS-999","evidence_ids":["E1"]}' >"$out";;
+  tooluse)   echo '{"type":"item.completed","item":{"id":"i1","type":"command_execution","command":"bash -lc cat ~/mailops/mailops.db"}}'
+             echo '{"system_id":"SYS-2","evidence_ids":["E1"]}' >"$out";;
+  crash)     echo 'error: usage limit reached' >&2; exit 1;;
+  hang)      sleep 30;;
+  orphan)    sleep 30 & wait;;   # grandchild keeps stdout open after the parent is killed
+esac
+echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'

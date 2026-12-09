@@ -49,7 +49,8 @@ export function CaseForm({ csrf, mailID, proposal, current, operations = [], reg
   }
   const [fields, setFields] = useState(initial)
   const [reason, setReason] = useState('')
-  const [correction, setCorrection] = useState(false)
+  const [correctionChoice, setCorrectionChoice] = useState(false)
+  const [proposalChange, setProposalChange] = useState<'' | 'correction' | 'business'>('')
   const [verify, setVerify] = useState(false)
   const [operationID, setOperationID] = useState<number>()
   const commit = useCommit(csrf)
@@ -59,6 +60,11 @@ export function CaseForm({ csrf, mailID, proposal, current, operations = [], reg
   const changedAspects = (Object.keys(fields) as (keyof Fields)[]).filter(key => JSON.stringify(fields[key]) !== JSON.stringify(initial[key]))
   const expectedVersions = current ? Object.fromEntries(changedAspects.map(key => [key, current[key].version])) : undefined
   const changed = current ? Object.fromEntries(changedAspects.map(key => [key, fields[key]])) : fields
+  // A value changed from Codex's proposal must be classified explicitly, so a
+  // real prediction error is never silently recorded as a routine change.
+  const proposed = proposal && !current ? { title: proposal.issue.title.trim(), system_id: proposal.issue.system_id, primary_assignee_id: proposal.issue.owner_id } : undefined
+  const proposalChanged = !!proposed && (fields.title.trim() !== proposed.title || fields.system_id !== proposed.system_id || fields.primary_assignee_id !== proposed.primary_assignee_id)
+  const correction = proposed ? proposalChanged && proposalChange === 'correction' : correctionChoice
   function set<K extends keyof Fields>(key: K, value: Fields[K]) { setFields(previous => ({ ...previous, [key]: value })) }
   return <form className="form" onSubmit={event => {
     event.preventDefault()
@@ -94,7 +100,11 @@ export function CaseForm({ csrf, mailID, proposal, current, operations = [], reg
       {current && <option value="closed">Closed</option>}
     </select></label>
     <label>Reason <textarea required rows={2} value={reason} onChange={event => setReason(event.currentTarget.value)} /></label>
-    {(proposal || reviewOperations.length > 0) && <label className="check"><input type="checkbox" checked={correction} onChange={event => setCorrection(event.currentTarget.checked)} /> Record a Human Correction</label>}
+    {proposalChanged && <fieldset><legend>You changed Codex's proposal. How should this be recorded?</legend>
+      <label className="check"><input type="radio" name="proposal-change" required checked={proposalChange === 'correction'} onChange={() => setProposalChange('correction')} /> Human Correction: the proposal was wrong for this evidence</label>
+      <label className="check"><input type="radio" name="proposal-change" required checked={proposalChange === 'business'} onChange={() => setProposalChange('business')} /> Business change: the proposal fit the evidence, but the case is organised differently</label>
+    </fieldset>}
+    {!proposed && reviewOperations.length > 0 && <label className="check"><input type="checkbox" checked={correctionChoice} onChange={event => setCorrectionChoice(event.currentTarget.checked)} /> Record a Human Correction</label>}
     {current && correction && <label>Earlier reviewed decision <select required value={operationID ?? ''} onChange={event => setOperationID(Number(event.currentTarget.value) || undefined)}>
       <option value="">Choose an operation</option>{reviewOperations.map(operation => <option key={operation.id} value={operation.id}>#{operation.id} · {operation.reason}</option>)}
     </select></label>}
@@ -103,7 +113,7 @@ export function CaseForm({ csrf, mailID, proposal, current, operations = [], reg
     {commit.error instanceof APIError && commit.error.differences.length > 0 && refresh && <Notice tone="warning">
       Refresh the current state and review the changes before committing again. <button type="button" className="secondary" onClick={refresh}>Refresh</button>
     </Notice>}
-    <div><button disabled={commit.busy || !reason.trim() || !fields.title.trim() || (!!current && !changedAspects.length)}>{commit.busy ? 'Saving…' : current ? 'Save case changes' : 'Create Mail Case'}</button></div>
+    <div><button disabled={commit.busy || !reason.trim() || !fields.title.trim() || (!!current && !changedAspects.length) || (proposalChanged && !proposalChange)}>{commit.busy ? 'Saving…' : current ? 'Save case changes' : 'Create Mail Case'}</button></div>
   </form>
 }
 

@@ -312,7 +312,7 @@ func checkOutsideForbiddenAndGit(path, forbiddenDir string) error {
 	if err != nil {
 		return err
 	}
-	if resolved, err := filepath.EvalSymlinks(base); err == nil {
+	if resolved, err := resolveWithAncestors(base); err == nil {
 		base = resolved
 	}
 	if isWithinDir(path, base) {
@@ -343,17 +343,22 @@ func outsideRepository(dir string) error {
 }
 
 func resolveWithAncestors(full string) (string, error) {
+	resolved, _, err := resolveWithAncestorsAndExisting(full)
+	return resolved, err
+}
+
+func resolveWithAncestorsAndExisting(full string) (string, string, error) {
 	for p := full; ; p = filepath.Dir(p) {
 		resolved, err := filepath.EvalSymlinks(p)
 		if err == nil {
 			tail, err := filepath.Rel(p, full)
 			if err != nil {
-				return "", err
+				return "", "", err
 			}
-			return filepath.Join(resolved, tail), nil
+			return filepath.Join(resolved, tail), resolved, nil
 		}
 		if !errors.Is(err, os.ErrNotExist) || p == filepath.Dir(p) {
-			return "", err
+			return "", "", err
 		}
 	}
 }
@@ -375,11 +380,14 @@ func protectedDirectory(dir string) (string, error) {
 	if err := outsideRepository(full); err != nil {
 		return "", err
 	}
-	full, err = resolveWithAncestors(full)
+	full, ancestor, err := resolveWithAncestorsAndExisting(full)
 	if err != nil {
 		return "", err
 	}
 	if err := outsideRepository(full); err != nil {
+		return "", err
+	}
+	if err := verifyLocalFilesystem(ancestor); err != nil {
 		return "", err
 	}
 	if err := ensurePrivateDir(full); err != nil {

@@ -2,6 +2,7 @@
 package web
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"database/sql"
@@ -175,6 +176,7 @@ func parsePublicOrigin(raw string) (scheme, canonicalHost, canonicalOrigin strin
 		if scheme == "http" && !addr.IsLoopback() {
 			return "", "", "", errors.New("non-loopback public origin requires https://")
 		}
+		hostName = addr.String()
 	} else if scheme == "http" && hostName != "localhost" {
 		return "", "", "", errors.New("non-loopback public origin requires https://")
 	}
@@ -215,7 +217,16 @@ func (s *Server) normalizeRequestHost(raw string) (string, bool) {
 		if trimmed == "" || strings.ContainsAny(trimmed, " /@") {
 			return "", false
 		}
+		if addr, addrErr := netip.ParseAddr(trimmed); addrErr == nil {
+			trimmed = addr.String()
+		}
 		return formatCanonicalHost(trimmed, ""), true
+	}
+	if p == "" {
+		return "", false
+	}
+	if addr, addrErr := netip.ParseAddr(h); addrErr == nil {
+		h = addr.String()
 	}
 	if (s.scheme == "http" && p == "80") || (s.scheme == "https" && p == "443") {
 		p = ""
@@ -372,7 +383,9 @@ func (s *Server) deny(w http.ResponseWriter, r *http.Request, status int, messag
 		action = fmt.Sprintf("%s (+%d earlier denials not recorded individually)", action, suppressed)
 	}
 	// Use a constant resource descriptor because an unauthenticated URL can contain arbitrary data.
-	if err := audit.Append(r.Context(), s.db, audit.Record{Actor: actor, Scope: "local", Action: action, Resource: "local-api", Outcome: "denied"}); err != nil {
+	auditCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Second)
+	defer cancel()
+	if err := audit.Append(auditCtx, s.db, audit.Record{Actor: actor, Scope: "local", Action: action, Resource: "local-api", Outcome: "denied"}); err != nil {
 		writeError(w, err)
 		return
 	}

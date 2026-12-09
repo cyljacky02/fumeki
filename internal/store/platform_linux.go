@@ -21,7 +21,7 @@ func verifyLocalFilesystem(path string) error {
 	if err := unix.Statfs(path, &fs); err != nil {
 		return err
 	}
-	switch uint64(fs.Type) {
+	switch uint64(uint32(fs.Type)) {
 	case linuxNFSSuperMagic, linuxCIFSSuperMagic, linuxSMBSuperMagic, linuxSMB2SuperMagic, linuxNCPSuperMagic:
 		return errors.New("MailOps data directory must be on a local filesystem (network filesystems break SQLite WAL and single-instance locking)")
 	}

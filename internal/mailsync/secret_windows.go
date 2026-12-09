@@ -59,7 +59,7 @@ func (s *dpapiSecretStore) Load(ctx context.Context, account string) ([]byte, er
 	if err != nil {
 		return nil, &Failure{Kind: FailureKeychain, Detail: "cannot read DPAPI Graph credential file"}
 	}
-	plain, err := dpapiUnprotect(blob, sealedAAD(account))
+	plain, err := dpapiUnprotect(blob, credentialContext(account))
 	if err != nil {
 		return nil, &Failure{Kind: FailureKeychain, Detail: "cannot decrypt DPAPI Graph credentials for the current Windows user"}
 	}
@@ -73,7 +73,7 @@ func (s *dpapiSecretStore) Save(ctx context.Context, account string, value []byt
 	if !validAccountKey(account) || len(value) == 0 || len(value) > 1<<20 || s.db == nil {
 		return &Failure{Kind: FailureKeychain, Detail: "invalid Graph credential payload"}
 	}
-	sealed, err := dpapiProtect(value, sealedAAD(account))
+	sealed, err := dpapiProtect(value, credentialContext(account))
 	if err != nil {
 		return &Failure{Kind: FailureKeychain, Detail: "Windows DPAPI encryption failed"}
 	}

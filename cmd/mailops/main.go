@@ -135,6 +135,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 			return err
 		}
 		a := app.New(db, mailsync.NewGraph(auth, nil), auth, cfg.runner(db.Dir), buildVersion())
+		a.GraphSecrets = secrets
 		return setup(ctx, current, out, a, *registryPath, *reauth)
 	}
 	var auth *mailsync.DeviceAuth
@@ -149,6 +150,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		tokens = auth
 	}
 	a := app.New(db, mailsync.NewGraph(tokens, nil), auth, cfg.runner(db.Dir), buildVersion())
+	a.GraphSecrets = secrets
 	if args[0] == "doctor" {
 		if err := doctor(ctx, out, a); err != nil || !*preflight {
 			return err

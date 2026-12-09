@@ -30,6 +30,30 @@ func (l *windowsLockHandle) Close() error {
 	return l.file.Close()
 }
 
+type windowsIdentity struct {
+	user     *windows.SID
+	system   *windows.SID
+	admins   *windows.SID
+	elevated bool
+}
+
+func currentWindowsIdentity() (windowsIdentity, error) {
+	tok := windows.GetCurrentProcessToken()
+	user, err := tok.GetTokenUser()
+	if err != nil {
+		return windowsIdentity{}, fmt.Errorf("query current Windows user SID: %w", err)
+	}
+	sy, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
+	if err != nil {
+		return windowsIdentity{}, err
+	}
+	ba, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if err != nil {
+		return windowsIdentity{}, err
+	}
+	return windowsIdentity{user: user.User.Sid, system: sy, admins: ba, elevated: tok.IsElevated()}, nil
+}
+
 func acquireInstanceLock(path string) (io.Closer, error) {
 	f, err := openPrivateFile(path)
 	if err != nil {
@@ -51,29 +75,12 @@ func acquireInstanceLock(path string) (io.Closer, error) {
 	return &windowsLockHandle{file: f}, nil
 }
 
-func currentUserAndAllowedSIDs() (*windows.SID, *windows.SID, *windows.SID, bool, error) {
-	tok := windows.GetCurrentProcessToken()
-	user, err := tok.GetTokenUser()
-	if err != nil {
-		return nil, nil, nil, false, fmt.Errorf("query current Windows user SID: %w", err)
-	}
-	sy, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
-	if err != nil {
-		return nil, nil, nil, false, err
-	}
-	ba, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
-	if err != nil {
-		return nil, nil, nil, false, err
-	}
-	return user.User.Sid, sy, ba, tok.IsElevated(), nil
-}
-
 func privateSecurityDescriptor(userSID *windows.SID, inherit bool) (*windows.SECURITY_DESCRIPTOR, error) {
 	flags := ""
 	if inherit {
 		flags = "OICI"
 	}
-	sddl := fmt.Sprintf("D:P(A;%s;FA;;;%s)(A;%s;FA;;;SY)(A;%s;FA;;;BA)", flags, userSID.String(), flags, flags)
+	sddl := fmt.Sprintf("O:%sD:P(A;%s;FA;;;%s)(A;%s;FA;;;SY)(A;%s;FA;;;BA)", userSID.String(), flags, userSID.String(), flags, flags)
 	return windows.SecurityDescriptorFromString(sddl)
 }
 
@@ -88,13 +95,35 @@ func privateSecurityAttributes(userSID *windows.SID, inherit bool) (*windows.Sec
 	}, nil
 }
 
+// applyOwnerAndPrivateDACL enforces Owner=CurrentUser (preventing UAC elevated
+// setup from leaving BUILTIN\Administrators-owned files unreadable by a later
+// non-elevated serve) and a protected DACL restricted to {User, SYSTEM, Admins}.
+func applyOwnerAndPrivateDACL(path string, userSID *windows.SID, inherit bool) error {
+	sd, err := privateSecurityDescriptor(userSID, inherit)
+	if err != nil {
+		return err
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		return err
+	}
+	secInfo := windows.SECURITY_INFORMATION(windows.OWNER_SECURITY_INFORMATION | windows.DACL_SECURITY_INFORMATION | windows.PROTECTED_DACL_SECURITY_INFORMATION)
+	if err := windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, secInfo, userSID, nil, dacl, nil); err != nil {
+		// Fall back to DACL-only if non-elevated owner rewrite is disallowed when already owned by user.
+		if daclErr := windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); daclErr != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func ensurePrivateDir(full string) error {
-	userSID, sySID, baSID, elevated, err := currentUserAndAllowedSIDs()
+	id, err := currentWindowsIdentity()
 	if err != nil {
 		return err
 	}
 	if _, err := os.Lstat(full); errors.Is(err, os.ErrNotExist) {
-		if err := createPrivateDirAll(full, userSID); err != nil {
+		if err := createPrivateDirAll(full, id.user); err != nil {
 			return err
 		}
 	} else if err != nil {
@@ -110,7 +139,7 @@ func ensurePrivateDir(full string) error {
 	if err := verifyHandleVolumeAndType(h, full, true); err != nil {
 		return err
 	}
-	if err := verifyHandleSecurity(h, full, userSID, sySID, baSID, elevated); err != nil {
+	if err := verifyHandleSecurity(h, full, id, false); err != nil {
 		return err
 	}
 	markNotContentIndexed(full)
@@ -137,34 +166,25 @@ func createPrivateDirAll(full string, userSID *windows.SID) error {
 	if err := windows.CreateDirectory(p16, sa); err != nil && !errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
 		return err
 	}
-	// Ensure Owner is CurrentUser (not Administrators under UAC elevation) and DACL is protected.
-	sd, err := privateSecurityDescriptor(userSID, true)
-	if err != nil {
+	if err := applyOwnerAndPrivateDACL(full, userSID, true); err != nil {
 		return err
-	}
-	dacl, _, err := sd.DACL()
-	if err != nil {
-		return err
-	}
-	secInfo := windows.SECURITY_INFORMATION(windows.OWNER_SECURITY_INFORMATION | windows.DACL_SECURITY_INFORMATION | windows.PROTECTED_DACL_SECURITY_INFORMATION)
-	if err := windows.SetNamedSecurityInfo(full, windows.SE_FILE_OBJECT, secInfo, userSID, nil, dacl, nil); err != nil {
-		// Fall back to DACL-only if non-elevated owner change is disallowed when already owned by user.
-		if daclErr := windows.SetNamedSecurityInfo(full, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); daclErr != nil {
-			return err
-		}
 	}
 	markNotContentIndexed(full)
 	return nil
 }
 
 func openPrivateFile(path string) (*os.File, error) {
-	userSID, sySID, baSID, elevated, err := currentUserAndAllowedSIDs()
+	id, err := currentWindowsIdentity()
 	if err != nil {
 		return nil, err
 	}
-	sa, err := privateSecurityAttributes(userSID, false)
+	sa, err := privateSecurityAttributes(id.user, false)
 	if err != nil {
 		return nil, err
+	}
+	created := false
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		created = true
 	}
 	h, err := openWindowsHandle(
 		path,
@@ -176,11 +196,14 @@ func openPrivateFile(path string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
+	if created && id.elevated {
+		_ = applyOwnerAndPrivateDACL(path, id.user, false)
+	}
 	if err := verifyHandleVolumeAndType(h, path, false); err != nil {
 		_ = windows.CloseHandle(h)
 		return nil, err
 	}
-	if err := verifyHandleSecurity(h, path, userSID, sySID, baSID, elevated); err != nil {
+	if err := verifyHandleSecurity(h, path, id, false); err != nil {
 		_ = windows.CloseHandle(h)
 		return nil, err
 	}
@@ -188,7 +211,15 @@ func openPrivateFile(path string) (*os.File, error) {
 }
 
 func readPrivateFile(path string, maxBytes int64) ([]byte, error) {
-	userSID, sySID, baSID, elevated, err := currentUserAndAllowedSIDs()
+	return readValidatedWindowsFile(path, maxBytes, false)
+}
+
+func readExternalSecretFile(path string, maxBytes int64) ([]byte, error) {
+	return readValidatedWindowsFile(path, maxBytes, true)
+}
+
+func readValidatedWindowsFile(path string, maxBytes int64, allowAdminOrSystemOwner bool) ([]byte, error) {
+	id, err := currentWindowsIdentity()
 	if err != nil {
 		return nil, err
 	}
@@ -209,7 +240,7 @@ func readPrivateFile(path string, maxBytes int64) ([]byte, error) {
 		_ = windows.CloseHandle(h)
 		return nil, err
 	}
-	if err := verifyHandleSecurity(h, path, userSID, sySID, baSID, elevated); err != nil {
+	if err := verifyHandleSecurity(h, path, id, allowAdminOrSystemOwner); err != nil {
 		_ = windows.CloseHandle(h)
 		return nil, err
 	}
@@ -219,11 +250,11 @@ func readPrivateFile(path string, maxBytes int64) ([]byte, error) {
 }
 
 func writePrivateFileAtomic(dir, base string, data []byte) error {
-	userSID, _, _, _, err := currentUserAndAllowedSIDs()
+	id, err := currentWindowsIdentity()
 	if err != nil {
 		return err
 	}
-	sa, err := privateSecurityAttributes(userSID, false)
+	sa, err := privateSecurityAttributes(id.user, false)
 	if err != nil {
 		return err
 	}
@@ -246,7 +277,13 @@ func writePrivateFileAtomic(dir, base string, data []byte) error {
 	cleanup := true
 	defer func() {
 		if cleanup {
-			_ = removeWithRetry(tmpPath)
+			_ = retrySharingViolation(func() error {
+				err := os.Remove(tmpPath)
+				if errors.Is(err, os.ErrNotExist) {
+					return nil
+				}
+				return err
+			})
 		}
 	}()
 	if _, err := f.Write(data); err != nil {
@@ -260,20 +297,19 @@ func writePrivateFileAtomic(dir, base string, data []byte) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
+	if id.elevated {
+		_ = applyOwnerAndPrivateDACL(tmpPath, id.user, false)
+	}
 	target := filepath.Join(dir, base)
-	if err := renameWithRetry(tmpPath, target); err != nil {
+	if err := retrySharingViolation(func() error { return os.Rename(tmpPath, target) }); err != nil {
 		return err
 	}
 	cleanup = false
 	return nil
 }
 
-func readExternalSecretFile(path string, maxBytes int64) ([]byte, error) {
-	return readPrivateFile(path, maxBytes)
-}
-
 func writeNewPrivateFile(path string, data []byte) error {
-	userSID, _, _, _, err := currentUserAndAllowedSIDs()
+	id, err := currentWindowsIdentity()
 	if err != nil {
 		return err
 	}
@@ -281,7 +317,7 @@ func writeNewPrivateFile(path string, data []byte) error {
 	if err := os.MkdirAll(parent, 0700); err != nil {
 		return err
 	}
-	sa, err := privateSecurityAttributes(userSID, false)
+	sa, err := privateSecurityAttributes(id.user, false)
 	if err != nil {
 		return err
 	}
@@ -301,15 +337,21 @@ func writeNewPrivateFile(path string, data []byte) error {
 	f := os.NewFile(uintptr(h), path)
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
-		_ = removeWithRetry(path)
+		_ = os.Remove(path)
 		return err
 	}
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
-		_ = removeWithRetry(path)
+		_ = os.Remove(path)
 		return err
 	}
-	return f.Close()
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if id.elevated {
+		_ = applyOwnerAndPrivateDACL(path, id.user, false)
+	}
+	return nil
 }
 
 func openWindowsHandle(path string, access, disposition, flags uint32, sa *windows.SecurityAttributes) (windows.Handle, error) {
@@ -362,7 +404,7 @@ func verifyHandleVolumeAndType(h windows.Handle, path string, wantDir bool) erro
 	return nil
 }
 
-func verifyHandleSecurity(h windows.Handle, path string, userSID, sySID, baSID *windows.SID, elevated bool) error {
+func verifyHandleSecurity(h windows.Handle, path string, id windowsIdentity, allowAdminOrSystemOwner bool) error {
 	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		return fmt.Errorf("inspect Windows security descriptor for %s: %w", filepath.Base(path), err)
@@ -371,9 +413,11 @@ func verifyHandleSecurity(h windows.Handle, path string, userSID, sySID, baSID *
 	if err != nil || owner == nil {
 		return fmt.Errorf("cannot verify Windows owner for %s", filepath.Base(path))
 	}
-	ownerOK := owner.Equals(userSID) || (elevated && owner.Equals(baSID))
+	ownerOK := owner.Equals(id.user) ||
+		(id.elevated && owner.Equals(id.admins)) ||
+		(allowAdminOrSystemOwner && (owner.Equals(id.admins) || owner.Equals(id.system)))
 	if !ownerOK {
-		return fmt.Errorf("%s is owned by %s instead of the current Windows user %s", filepath.Base(path), owner.String(), userSID.String())
+		return fmt.Errorf("%s is owned by %s instead of the current Windows user %s", filepath.Base(path), owner.String(), id.user.String())
 	}
 	control, _, err := sd.Control()
 	if err != nil {
@@ -400,16 +444,16 @@ func verifyHandleSecurity(h windows.Handle, path string, userSID, sySID, baSID *
 			return fmt.Errorf("%s contains invalid Windows SID in DACL", filepath.Base(path))
 		}
 		switch {
-		case sid.Equals(userSID):
+		case sid.Equals(id.user):
 			if ace.Header.AceFlags&windows.INHERIT_ONLY_ACE == 0 && ace.Mask != 0 {
 				userAllowed = true
 			}
-		case sid.Equals(sySID), sid.Equals(baSID):
+		case sid.Equals(id.system), sid.Equals(id.admins):
 		default:
 			return fmt.Errorf("%s grants Windows ACL access to non-owner principal %s; restrict ACLs to the current user, SYSTEM, and Administrators", filepath.Base(path), sid.String())
 		}
 	}
-	if !userAllowed && !elevated {
+	if !userAllowed && !id.elevated {
 		return fmt.Errorf("%s does not grant access to the current Windows user", filepath.Base(path))
 	}
 	return nil
@@ -427,23 +471,11 @@ func markNotContentIndexed(path string) {
 	_ = windows.SetFileAttributes(p16, attrs|windows.FILE_ATTRIBUTE_NOT_CONTENT_INDEXED)
 }
 
-func renameWithRetry(src, dst string) error {
+func retrySharingViolation(fn func() error) error {
 	var err error
 	for range 5 {
-		err = os.Rename(src, dst)
+		err = fn()
 		if err == nil || (!errors.Is(err, windows.ERROR_SHARING_VIOLATION) && !errors.Is(err, windows.ERROR_ACCESS_DENIED)) {
-			return err
-		}
-		time.Sleep(40 * time.Millisecond)
-	}
-	return err
-}
-
-func removeWithRetry(path string) error {
-	var err error
-	for range 5 {
-		err = os.Remove(path)
-		if err == nil || errors.Is(err, os.ErrNotExist) || (!errors.Is(err, windows.ERROR_SHARING_VIOLATION) && !errors.Is(err, windows.ERROR_ACCESS_DENIED)) {
 			return err
 		}
 		time.Sleep(40 * time.Millisecond)

@@ -30,6 +30,19 @@ func TestDoctorWorksWithExplicitDataDirWhenHomeIsUnset(t *testing.T) {
 	if diag["database"] != filepath.Join(dir, "mailops.sqlite") && !strings.HasSuffix(diag["database"].(string), string(filepath.Separator)+"mailops.sqlite") {
 		t.Fatalf("database path = %v", diag["database"])
 	}
+	graph, _ := diag["graph"].(map[string]any)
+	if graph["credential_store"] == nil || graph["credential_store"] == "" {
+		t.Fatalf("doctor omitted credential_store: %+v", graph)
+	}
+
+	// Pre-setup doctor must surface an invalid credential key file fail-closed.
+	out.Reset()
+	if err := run(context.Background(), []string{"doctor", "-data-dir", dir, "-credential-key-file", filepath.Join(t.TempDir(), "missing.key")}, strings.NewReader(""), &out); err != nil {
+		t.Fatalf("doctor with missing key file errored: %v", err)
+	}
+	if !strings.Contains(out.String(), "keychain_unavailable") || !strings.Contains(out.String(), `"credential_store": "sealed-key-file"`) {
+		t.Fatalf("doctor did not report pre-setup credential key blocker:\n%s", out.String())
+	}
 }
 
 func TestKeygenCreatesPrivateKeyOutsideDataDir(t *testing.T) {

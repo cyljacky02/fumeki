@@ -164,6 +164,9 @@ func (a *DeviceAuth) login(ctx context.Context, show func(DevicePrompt), permit 
 func (a *DeviceAuth) Status(ctx context.Context) (AuthStatus, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if err := a.secrets.Check(ctx); err != nil {
+		return AuthStatus{}, secretStoreFailure(err, "credential store unavailable")
+	}
 	set, err := a.token(ctx)
 	if err != nil {
 		return AuthStatus{}, err

@@ -82,9 +82,10 @@ func buildRunEnv(codexPath, home, tmpRoot, codexHome string) ([]string, error) {
 
 // runSupervisedProcess creates a Windows Job Object with
 // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE (and no breakaway), starts the CLI
-// suspended, attaches it to the Job Object via Go 1.25 Process.WithHandle, and
-// resumes its primary thread. On timeout, cancellation, or exit, the entire
-// process tree is terminated.
+// suspended, opens its process handle via windows.OpenProcess (PID cannot
+// recycle while suspended and cmd.Process holds its primary handle), attaches
+// it to the Job Object, and resumes its primary thread. On timeout,
+// cancellation, or exit, the entire process tree is terminated.
 func runSupervisedProcess(ctx context.Context, path string, args []string, dir string, env []string, input []byte) processResult {
 	job, err := createKillOnCloseJob()
 	if err != nil {

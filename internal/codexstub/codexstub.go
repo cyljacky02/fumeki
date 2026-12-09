@@ -3,10 +3,12 @@
 package codexstub
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -22,7 +24,6 @@ type Scenario struct {
 	LoginExit              int      `json:"login_exit,omitempty"`
 	LoginMarkerPath        string   `json:"login_marker_path,omitempty"`
 	ExecStdout             string   `json:"exec_stdout,omitempty"`
-	ExecStderr             string   `json:"exec_stderr,omitempty"`
 	ExecExit               int      `json:"exec_exit,omitempty"`
 	RequireEmptyWorkDir    bool     `json:"require_empty_work_dir,omitempty"`
 	RequireWorkDir         string   `json:"require_work_dir,omitempty"`
@@ -205,9 +206,6 @@ func runStub() int {
 				return 92
 			}
 		}
-		if s.ExecStderr != "" {
-			fmt.Fprint(os.Stderr, s.ExecStderr)
-		}
 		if s.ExecStdout != "" {
 			fmt.Fprint(os.Stdout, s.ExecStdout)
 		}
@@ -270,6 +268,23 @@ func samePath(a, b string) bool {
 		return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
 	}
 	return filepath.Clean(a) == filepath.Clean(b)
+}
+
+func spawnLockChild(exe, lockPath string) error {
+	cmd := exec.Command(exe, "__descendant_lock", lockPath)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil {
+		return err
+	}
+	fmt.Print(line)
+	return cmd.Wait()
 }
 
 func containsArgSequence(args []string, needle string) bool {

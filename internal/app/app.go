@@ -29,13 +29,14 @@ func Open(ctx context.Context, dir string) (*store.DB, error) {
 }
 
 type App struct {
-	DB        *store.DB
-	GraphAuth *mailsync.DeviceAuth
-	Mail      *mailsync.Service
-	Evidence  *evidence.Service
-	Decision  *decision.Service
-	Cases     *cases.Service
-	Build     string
+	DB           *store.DB
+	GraphAuth    *mailsync.DeviceAuth
+	GraphSecrets mailsync.SecretStore
+	Mail         *mailsync.Service
+	Evidence     *evidence.Service
+	Decision     *decision.Service
+	Cases        *cases.Service
+	Build        string
 }
 
 func New(db *store.DB, graph *mailsync.Graph, auth *mailsync.DeviceAuth, runner decision.RunnerConfig, build string) *App {
@@ -332,10 +333,11 @@ type Manifest struct {
 }
 
 type GraphStatus struct {
-	Status   string   `json:"status"`
-	Reason   string   `json:"reason,omitempty"`
-	SignedIn bool     `json:"signed_in"`
-	Scopes   []string `json:"scopes"`
+	Status          string   `json:"status"`
+	Reason          string   `json:"reason,omitempty"`
+	CredentialStore string   `json:"credential_store,omitempty"`
+	SignedIn        bool     `json:"signed_in"`
+	Scopes          []string `json:"scopes"`
 }
 
 type Diagnosis struct {
@@ -361,6 +363,9 @@ func (a *App) Doctor(ctx context.Context, actor access.Actor) (Diagnosis, error)
 		return Diagnosis{}, err
 	}
 	result.Versions.Registry = rev.ID
+	if a.GraphSecrets != nil {
+		result.Graph.CredentialStore = a.GraphSecrets.Backend()
+	}
 	if a.GraphAuth != nil {
 		status, err := a.GraphAuth.Status(ctx)
 		if err == nil && status.SignedIn {
@@ -369,7 +374,11 @@ func (a *App) Doctor(ctx context.Context, actor access.Actor) (Diagnosis, error)
 		if err != nil {
 			result.Graph.Reason = workerError(err, "Graph authentication unavailable").Error()
 		} else {
-			result.Graph = GraphStatus{Status: "SIGNED_IN", SignedIn: status.SignedIn, Scopes: status.Scopes}
+			result.Graph = GraphStatus{Status: "SIGNED_IN", CredentialStore: result.Graph.CredentialStore, SignedIn: status.SignedIn, Scopes: status.Scopes}
+		}
+	} else if a.GraphSecrets != nil {
+		if err := a.GraphSecrets.Check(ctx); err != nil {
+			result.Graph.Reason = workerError(err, "Graph credential store unavailable").Error()
 		}
 	}
 	result.Codex, err = a.Decision.Probe(ctx, actor)

@@ -79,7 +79,7 @@ func (s *sealedFileSecretStore) Load(ctx context.Context, account string) ([]byt
 	}
 	nonce := blob[len(sealedMagic) : len(sealedMagic)+gcm.NonceSize()]
 	ciphertext := blob[len(sealedMagic)+gcm.NonceSize():]
-	plaintext, err := gcm.Open(nil, nonce, ciphertext, sealedAAD(account))
+	plaintext, err := gcm.Open(nil, nonce, ciphertext, credentialContext(account))
 	if err != nil {
 		return nil, &Failure{Kind: FailureKeychain, Detail: "cannot decrypt Graph credentials with the configured key file"}
 	}
@@ -113,7 +113,7 @@ func (s *sealedFileSecretStore) Save(ctx context.Context, account string, value 
 	out := make([]byte, 0, len(sealedMagic)+len(nonce)+len(value)+gcm.Overhead())
 	out = append(out, sealedMagic...)
 	out = append(out, nonce...)
-	out = gcm.Seal(out, nonce, value, sealedAAD(account))
+	out = gcm.Seal(out, nonce, value, credentialContext(account))
 	if err := s.db.WritePrivateFile(filepath.Join("credentials", account+".sealed"), out); err != nil {
 		return &Failure{Kind: FailureKeychain, Detail: "cannot write sealed Graph credential file"}
 	}
@@ -155,6 +155,6 @@ func decode32ByteKey(raw []byte) ([]byte, error) {
 	return nil, errors.New("invalid 32-byte key")
 }
 
-func sealedAAD(account string) []byte {
+func credentialContext(account string) []byte {
 	return []byte("com.fumeki.graph.oauth:v1:" + account)
 }

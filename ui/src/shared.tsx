@@ -104,6 +104,7 @@ export function Empty({ children }: { children: ReactNode }) {
 
 export function labelFor(value: string): string {
   if (!value) return 'Unknown'
+  if (value === 'ai') return 'AI'
   return value.replaceAll('_', ' ').replace(/^./, letter => letter.toUpperCase())
 }
 

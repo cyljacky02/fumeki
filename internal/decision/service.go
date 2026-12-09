@@ -24,16 +24,14 @@ func (s Service) Probe(ctx context.Context, actor access.Actor) (ProbeResult, er
 	env, err := s.environment()
 	if err != nil {
 		_, cliErr := resolveCodex(s.Runner.CodexPath)
-		return ProbeResult{Status: "BLOCKED", Reason: err.Error(), Mechanism: isolationMechanism, Fallback: fallbackStatus, CLIAvailable: cliErr == nil}, nil
+		return ProbeResult{Status: "BLOCKED", Reason: err.Error(), Mechanism: isolationMechanism, ResidualRisks: residualRisks, CLIAvailable: cliErr == nil}, nil
 	}
 	defer env.close()
-	result := s.probe(ctx, env)
-	result.Fallback = fallbackStatus
-	return result, nil
+	return s.probe(ctx, env), nil
 }
 
 // PreflightResult reports one synthetic classification through the real
-// runner path: launcher, canary, signed-in exec flags, schema and parser.
+// runner path: signed-in exec flags, output schema and event parser.
 type PreflightResult struct {
 	Probe  ProbeResult `json:"probe"`
 	Status string      `json:"status"`
@@ -80,10 +78,6 @@ func (s Service) Preflight(ctx context.Context, actor access.Actor) (PreflightRe
 	result.Status, result.Reason, result.Issues = status, record.Reason, len(record.Issues)
 	return result, nil
 }
-
-// The deny-root permission-profile fallback (E1) has no code path: its signed-in
-// canary has not been verified, so Doctor states that it is disabled.
-const fallbackStatus = "disabled"
 
 func (s Service) environment() (*runEnvironment, error) {
 	config := s.Runner
@@ -230,7 +224,7 @@ func finishAnalysis(basis Basis, view candidateView, r processResult) (string, C
 	}
 	if r.err != nil {
 		switch {
-		case !r.verified && !r.timedOut:
+		case !r.started && !r.timedOut:
 			return failure("blocked", r.reason())
 		case r.timedOut:
 			return failure("timeout", r.reason())

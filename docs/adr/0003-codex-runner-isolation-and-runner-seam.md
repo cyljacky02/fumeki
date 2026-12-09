@@ -1,5 +1,7 @@
 # Codex runner: one private runner, OS-user isolation, stub-executable fault seam
 
+> **Status (2026-12-09):** the OS-user isolation part is superseded by [ADR 0009](0009-best-effort-codex-isolation-until-formal-release.md), following the owner decision that defers E1 to the Formal Release gate. The single private runner, typed task functions, process-group kill, structural schema validation and stub-executable fault seam still apply.
+
 `codex exec` has no supported tool-free mode under ChatGPT sign-in (openai/codex#58662, closed NOT_PLANNED). Its default read-only sandbox can read files outside the working directory. An outer macOS `sandbox-exec` around Codex breaks Codex's own sandbox (`sandbox_apply: Operation not permitted`).
 
 Therefore Codex runs as a separate OS user with no access to MailOps data or credentials. Each request gets an empty working directory, a dedicated `CODEX_HOME` and `--ephemeral`, behind a fail-closed doctor canary check (owner decision E1, 2026-12-09).

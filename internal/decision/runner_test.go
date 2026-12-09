@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -21,53 +20,69 @@ import (
 	"github.com/cyljacky02/fumeki/internal/registry"
 )
 
-// These TARGETED tests drive executable stubs under the test UID. The
-// production configuration guard still requires a distinct UID, verified by
-// TestAnalyzePersistsBasisAndFailsClosedWithoutLauncher.
+// These TARGETED tests drive stub executables through the production runner
+// path (ADR 0003 fault seam): prepareEnvironment, invoke and runProcess.
 func testEnvironment(t *testing.T, script string) *runEnvironment {
 	t.Helper()
-	if os.Geteuid() == 0 {
-		t.Skip("the same-UID canary tests need a non-root test process")
-	}
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	work := filepath.Join(dir, "work")
-	if err := os.Mkdir(work, 0700); err != nil {
+	cli, home := filepath.Join(dir, "fakecodex"), filepath.Join(dir, "codex-home")
+	if err := os.WriteFile(cli, []byte("#!/bin/sh\nset -eu\n"+script), 0700); err != nil {
 		t.Fatal(err)
 	}
-	cli, control, canary := filepath.Join(dir, "fakecodex"), filepath.Join(dir, "control"), filepath.Join(dir, "canary")
-	for path, contents := range map[string]string{cli: "#!/bin/sh\nset -eu\n" + script, control: "positive control", canary: "planted synthetic canary"} {
-		if err := os.WriteFile(path, []byte(contents), 0700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := os.Chmod(canary, 0000); err != nil {
+	if err := os.Mkdir(home, 0700); err != nil {
 		t.Fatal(err)
 	}
-	return &runEnvironment{config: RunnerConfig{CodexPath: cli, CodexHome: dir, LauncherPath: "/usr/bin/env", RunnerUID: os.Getuid()},
-		root: dir, work: work, control: control, canary: canary}
+	env, err := prepareEnvironment(RunnerConfig{CodexPath: cli, CodexHome: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(env.close)
+	return env
 }
 
-func TestProbeReportsReadableCanaryAndMissingDedicatedSignIn(t *testing.T) {
-	env := testEnvironment(t, `case " $* " in
-  *" --version "*) printf '%s\n' 'codex-cli 0.172.0';;
-  *" login status "*) exit 1;;
+// Isolation is best-effort until the Formal Release gate: the probe reports
+// readiness from the CLI and its sign-in only, never claims isolation, and
+// always lists the residual risks.
+func TestProbeReportsSignInAndResidualIsolationRisk(t *testing.T) {
+	for _, tc := range []struct {
+		login, status, reason string
+	}{
+		{`printf 'Not logged in\n'; exit 1`, "BLOCKED", "signed out"},
+		{`printf 'Logged in using ChatGPT\n'`, "READY", ""},
+	} {
+		env := testEnvironment(t, fmt.Sprintf(`case " $* " in
+  *" --version "*) printf '%%s\n' 'codex-cli 0.172.0';;
+  *" login status "*) %s;;
   *) exit 99;;
-esac`)
+esac`, tc.login))
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		probe := env.probe(ctx)
+		cancel()
+		if probe.Status != tc.status || probe.SignedIn != (tc.status == "READY") || !strings.Contains(probe.Reason, tc.reason) ||
+			probe.Isolation || probe.Mechanism != "best-effort" || len(probe.ResidualRisks) == 0 || probe.CLIVersion != "codex-cli 0.172.0" {
+			t.Fatalf("probe = %+v", probe)
+		}
+	}
+}
+
+// The CLI gets an empty private work directory and a scrubbed environment.
+func TestRunnerEnvironmentIsScrubbedAndEmpty(t *testing.T) {
+	t.Setenv("FUMEKI_TEST_SECRET", "must-not-leak")
+	env := testEnvironment(t, `[ -z "$(/bin/ls -A)" ] || exit 91
+[ -z "${FUMEKI_TEST_SECRET:-}" ] || exit 92
+[ "$TMPDIR" = "$(cd .. && pwd)" ] || exit 93
+[ -n "$HOME" ] && [ -n "$CODEX_HOME" ] || exit 94
+/bin/cat >/dev/null`)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	probe := env.probe(ctx)
-	if probe.Status != "BLOCKED" || !probe.Isolation || probe.SignedIn || !strings.Contains(probe.Reason, "signed out") {
-		t.Fatalf("signed-out probe = %+v", probe)
+	if r := env.invoke(ctx, []byte("synthetic")); r.err != nil {
+		t.Fatalf("invoke = %v, stderr %s", r.err, r.stderr)
 	}
-	if err := os.Chmod(env.canary, 0400); err != nil {
-		t.Fatal(err)
-	}
-	probe = env.probe(ctx)
-	if probe.Status != "BLOCKED" || probe.Isolation || !strings.Contains(probe.Reason, "read the protected MailOps data canary") {
-		t.Fatalf("readable canary probe = %+v", probe)
+	if info, err := os.Stat(env.root); err != nil || info.Mode().Perm() != 0700 {
+		t.Fatalf("run root mode %v: %v", info.Mode().Perm(), err)
 	}
 }
 
@@ -156,10 +171,9 @@ wait`)
 	}
 }
 
-// sudo >= 1.9.14 runs commands on a new pty session when it has a controlling
-// terminal, which breaks the process-group proof. The launcher must start in
-// its own session so that it never inherits the operator's terminal.
-func TestLauncherStartsInItsOwnSession(t *testing.T) {
+// The CLI runs in its own session and process group, so a timeout kills every
+// descendant that stays in the group and terminal signals never reach it.
+func TestRunnerStartsInItsOwnSession(t *testing.T) {
 	env := testEnvironment(t, "")
 	pidFile, release := filepath.Join(env.root, "pid"), filepath.Join(env.root, "release")
 	script := fmt.Sprintf("#!/bin/sh\nprintf '%%s' \"$$\" > %q\nwhile [ ! -e %q ]; do sleep 0.05; done\n", pidFile, release)
@@ -194,28 +208,8 @@ func TestLauncherStartsInItsOwnSession(t *testing.T) {
 	if err := <-session; err != nil {
 		t.Fatal(err)
 	}
-	if r.err != nil || !r.verified {
+	if r.err != nil || !r.started {
 		t.Fatalf("invoke = %+v", r)
-	}
-}
-
-func TestRunnerStagedFilesIgnoreUmask(t *testing.T) {
-	old := syscall.Umask(0077)
-	defer syscall.Umask(old)
-	root := t.TempDir()
-	work, control, err := stageRunnerFiles(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	schema := filepath.Join(root, "response-schema.json")
-	if err := writeRunnerReadable(schema, []byte(`{}`)); err != nil {
-		t.Fatal(err)
-	}
-	for path, want := range map[string]os.FileMode{root: 0711, work: 0555, control: 0644, schema: 0644} {
-		info, err := os.Stat(path)
-		if err != nil || info.Mode().Perm() != want {
-			t.Fatalf("%s mode = %v (want %v): %v", path, info.Mode().Perm(), want, err)
-		}
 	}
 }
 
@@ -237,20 +231,6 @@ func TestExecuteDisablesToolSurfacesOutsideTheSandbox(t *testing.T) {
 	for _, required := range []string{"apps", "plugins", "browser_use", "computer_use", "hooks"} {
 		if !slices.Contains(disabledFeatures, required) {
 			t.Fatalf("feature %s is not disabled", required)
-		}
-	}
-}
-
-func TestProtectedPathsIncludeAppHomeAndPrivateTemp(t *testing.T) {
-	paths := protectedPaths("/data/MailOps", "/Users/app", "/var/folders/xx/yy/T/", []string{"/extra"})
-	for _, want := range []string{"/data/MailOps", "/extra", "/Users/app", "/Users/app/.codex", "/Users/app/Library/Keychains", "/var/folders/xx/yy/T"} {
-		if !slices.Contains(paths, want) {
-			t.Fatalf("protected paths %v lack %s", paths, want)
-		}
-	}
-	for _, shared := range []string{"/tmp", "/private/tmp", "/tmp/"} {
-		if got := protectedPaths("/d", "/h", shared, nil); slices.Contains(got, filepath.Clean(shared)) {
-			t.Fatalf("shared temp root %s must not be protected: the runner work root lives there", shared)
 		}
 	}
 }

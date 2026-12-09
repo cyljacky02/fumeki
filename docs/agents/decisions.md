@@ -6,7 +6,7 @@ Each entry: date, decision, scope, condition for reopening.
 
 Source: [architecture council](https://github.com/cyljacky02/fumeki/issues/19); per-group decisions under `council/arch-*/decision.md` on branch `arch-council`.
 
-- **E1 Codex runner isolation.**
+- **E1 Codex runner isolation.** *Superseded on 2026-12-09 by "E1 deferred to the Formal Release gate" below. Kept for history.*
   - **Decision:** "isolated runner" (Spec §4) is satisfied by OS-enforced isolation:
     - Codex runs as a separate OS user with no read access to the MailOps data directory or credentials. The fallback is Codex's own deny-root permission profile.
     - Each request gets an empty working directory, a dedicated `CODEX_HOME` and `--ephemeral`.
@@ -42,3 +42,23 @@ Source: [architecture council](https://github.com/cyljacky02/fumeki/issues/19); 
     - The 追蹤暫停 (Tracking Pause) definition is sharpened.
   - **Scope:** GLOSSARY.md.
   - **Reopen if:** new usage conflicts with these terms.
+
+## 2026-12-09 — E1 deferred to the Formal Release gate (supersedes E1)
+
+Source: owner decision update "E1 Deferral and Implementation Scope Override", 2026-12-09, given after the M1 engineering review of PR #21.
+
+- **Decision:**
+  - Mandatory platform-specific Codex runner isolation (E1: separate OS user, deny-root fallback, fail-closed canary) is deferred to the Formal Release gate. The final hosting environment is undecided (Windows, Linux, containers or managed hosting). macOS is only the development environment.
+  - Until Formal Release, the runner uses best-effort, least-privilege execution: an empty private working directory, ephemeral execution, minimised input over stdin, a scrubbed environment, Codex's read-only sandbox, disabled out-of-sandbox tool features, and timeout, cancellation and failure handling.
+  - Actual isolation limits are reported as documented residual risks, never as a pass and never as a development blocker on their own.
+  - The owner accepts the documented residual isolation risk during development and authorised internal evaluation. Complete isolation is not guaranteed.
+  - Do not build macOS-specific isolation beyond what local development needs. Do not build Windows, Linux or container isolation adapters yet.
+  - This decision does not authorise unrelated data access or override organisational data-handling policy.
+- **Consequences:**
+  - M1 acceptance (A01, POC restart) validates the product workflow: real Outlook mail → durable evidence → real Codex analysis → human review → Mail Case → Verified Annotation → Observed Reply → durable restart. Incomplete isolation alone does not block it.
+  - E1-related review findings and tests are reclassified as **DEFERRED — Formal Release Gate**. See ADR 0009 and `docs/m1-review.md`.
+- **Scope:** all milestones before the Formal Release gate.
+- **Reopen:**
+  - when the hosting environment is chosen; or
+  - at the Formal Release gate, where the isolation design and its mandatory verification must be decided; or
+  - if a data-handling policy requires stronger isolation for a specific use.

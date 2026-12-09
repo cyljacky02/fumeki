@@ -32,12 +32,10 @@ import (
 var version string
 
 type Config struct {
-	Tenant     string `json:"tenant"`
-	ClientID   string `json:"client_id"`
-	CodexPath  string `json:"codex_path"`
-	CodexHome  string `json:"codex_home"`
-	RunnerUID  int    `json:"runner_uid"`
-	RunnerUser string `json:"runner_user"`
+	Tenant    string `json:"tenant"`
+	ClientID  string `json:"client_id"`
+	CodexPath string `json:"codex_path"`
+	CodexHome string `json:"codex_home"`
 }
 
 func main() {
@@ -64,8 +62,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		return err
 	}
 	directory := fs.String("data-dir", defaultDir, "protected local data directory")
-	var tenant, client, registryPath, codexPath, codexHome, runnerUser *string
-	var runnerUID *int
+	var tenant, client, registryPath, codexPath, codexHome *string
 	var reauth *bool
 	var port *int
 	var preflight *bool
@@ -77,9 +74,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		client = fs.String("client-id", "", "tenant-approved Entra public application client ID")
 		registryPath = fs.String("registry", "", "System Registry JSON file")
 		codexPath = fs.String("codex-path", "", "absolute path to installed Codex CLI")
-		codexHome = fs.String("codex-home", "", "dedicated CODEX_HOME owned by the runner account")
-		runnerUser = fs.String("runner-user", "", "distinct local runner account, used with non-interactive sudo")
-		runnerUID = fs.Int("runner-uid", -1, "Unix UID of the distinct runner account")
+		codexHome = fs.String("codex-home", "", "optional dedicated CODEX_HOME (default: the Codex CLI's own home)")
 		reauth = fs.Bool("reauth", false, "start a fresh delegated Graph login")
 	case "doctor":
 		preflight = fs.Bool("codex-preflight", false, "also run one synthetic classification through the real Codex runner (no mail is read or sent)")
@@ -119,12 +114,6 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		}
 		if *codexHome != "" {
 			cfg.CodexHome = *codexHome
-		}
-		if *runnerUser != "" {
-			cfg.RunnerUser = *runnerUser
-		}
-		if *runnerUID >= 0 {
-			cfg.RunnerUID = *runnerUID
 		}
 		auth, err := mailsync.NewDeviceAuth(cfg.Tenant, cfg.ClientID)
 		if err != nil {
@@ -385,13 +374,9 @@ func writeConfig(dir string, cfg Config) error {
 }
 
 func (c Config) runner(dir string) decision.RunnerConfig {
-	cfg := decision.RunnerConfig{CodexPath: c.CodexPath, CodexHome: c.CodexHome, DataDir: dir, RunnerUID: c.RunnerUID}
+	cfg := decision.RunnerConfig{CodexPath: c.CodexPath, CodexHome: c.CodexHome, DataDir: dir}
 	if cfg.CodexPath == "" {
 		cfg.CodexPath, _ = exec.LookPath("codex")
-	}
-	if c.RunnerUser != "" {
-		cfg.LauncherPath = "/usr/bin/sudo"
-		cfg.LauncherArgs = []string{"-n", "-u", c.RunnerUser, "--"}
 	}
 	return cfg
 }

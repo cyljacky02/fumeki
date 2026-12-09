@@ -17,7 +17,7 @@ import (
 
 const miniRegistry = `{"systems":[{"id":"billing","name":"Billing","primary_owner":{"id":"alice","name":"Alice"}}]}`
 
-func TestAnalyzePersistsBasisAndFailsClosedWithoutLauncher(t *testing.T) {
+func TestAnalyzePersistsBasisAndDefersWithoutCodexCLI(t *testing.T) {
 	ctx := context.Background()
 	dir := filepath.Join(t.TempDir(), "db")
 	db, err := store.Open(ctx, dir, audit.Schema, registry.Schema, Schema, CompletionSchema)
@@ -29,12 +29,12 @@ func TestAnalyzePersistsBasisAndFailsClosedWithoutLauncher(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := Service{DB: db, Runner: RunnerConfig{CodexPath: "/bin/sh"}, Evidence: func(context.Context, access.Actor, string, string) ([]Evidence, error) {
+	s := Service{DB: db, Runner: RunnerConfig{}, Evidence: func(context.Context, access.Actor, string, string) ([]Evidence, error) {
 		return []Evidence{{RevisionID: "revision-1", Subject: "synthetic-subject", Text: "synthetic-body"}}, nil
 	}}
 	req := Request{LogicalEmailID: "logical-email", MailboxID: "representative-item", IdempotencyKey: "job-1"}
 	c, err := s.Analyze(ctx, access.System(), req)
-	if err != nil || c.Disposition != Deferred || !strings.Contains(c.Reason, "separate OS user launcher") {
+	if err != nil || c.Disposition != Deferred || !strings.Contains(c.Reason, "Codex CLI not found") {
 		t.Fatalf("blocked classification %+v: %v", c, err)
 	}
 	if err := db.Write(ctx, func(tx *sql.Tx) error {
@@ -132,15 +132,17 @@ func TestFinishedProviderRunIsPublishedAfterRestart(t *testing.T) {
 	}
 }
 
-func TestDoctorProbeFailsClosedAndReportsFallbackDisabled(t *testing.T) {
+// Without a usable CLI the probe is BLOCKED for that reason and still reports
+// best-effort isolation with its residual risks, never isolation=true.
+func TestDoctorProbeReportsBestEffortIsolation(t *testing.T) {
 	ctx := context.Background()
 	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "db"), audit.Schema, registry.Schema, Schema, CompletionSchema)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	p, err := Service{DB: db, Runner: RunnerConfig{CodexPath: "/bin/sh"}}.Probe(ctx, access.Operator())
-	if err != nil || p.Status != "BLOCKED" || p.Isolation || p.Mechanism != "separate-os-user" || p.Fallback != "disabled" {
+	p, err := Service{DB: db, Runner: RunnerConfig{}}.Probe(ctx, access.Operator())
+	if err != nil || p.Status != "BLOCKED" || p.Isolation || p.Mechanism != "best-effort" || len(p.ResidualRisks) == 0 || p.CLIAvailable {
 		t.Fatalf("probe = %+v: %v", p, err)
 	}
 }
@@ -158,7 +160,7 @@ func TestAnalyzeDefersMailThatLeftScopeBeforeTheProviderCall(t *testing.T) {
 	if _, err := registry.Import(ctx, db, access.Operator(), strings.NewReader(miniRegistry)); err != nil {
 		t.Fatal(err)
 	}
-	s := Service{DB: db, Runner: RunnerConfig{CodexPath: "/bin/sh"}, Evidence: func(context.Context, access.Actor, string, string) ([]Evidence, error) {
+	s := Service{DB: db, Runner: RunnerConfig{}, Evidence: func(context.Context, access.Actor, string, string) ([]Evidence, error) {
 		return []Evidence{{RevisionID: "revision-1", Subject: "synthetic-subject", Text: "synthetic-body"}}, nil
 	}}
 	admitted := 0
@@ -181,8 +183,8 @@ func TestPreflightIsSyntheticAndFailsClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	p, err := Service{DB: db, Runner: RunnerConfig{CodexPath: "/bin/sh"}}.Preflight(ctx, access.Operator())
-	if err != nil || p.Status != "blocked" || p.Probe.Status != "BLOCKED" || !strings.Contains(p.Reason, "separate OS user launcher") {
+	p, err := Service{DB: db, Runner: RunnerConfig{}}.Preflight(ctx, access.Operator())
+	if err != nil || p.Status != "blocked" || p.Probe.Status != "BLOCKED" || !strings.Contains(p.Reason, "Codex CLI not found") {
 		t.Fatalf("preflight = %+v: %v", p, err)
 	}
 	prompt, err := renderPrompt(preflightView, preflightEvidence)

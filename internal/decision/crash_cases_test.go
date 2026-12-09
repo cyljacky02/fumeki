@@ -5,10 +5,12 @@ package decision_test
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -90,9 +92,23 @@ func TestTARGETEDCrashAfterProviderRunCreatesAtMostOneCase(t *testing.T) {
 	if err != nil || detail.Revision == nil {
 		t.Fatalf("evidence %+v: %v", detail, err)
 	}
-	if _, err := registry.Import(ctx, db, operator, strings.NewReader(`{"systems":[{"name":"Billing","primary_owner":{"name":"Alice"}}]}`)); err != nil {
+	rev, err := registry.Import(ctx, db, operator, strings.NewReader(`{"systems":[{"name":"Billing","primary_owner":{"name":"Alice"}}]}`))
+	if err != nil {
 		t.Fatal(err)
 	}
+	// The stub CLI answers through the production runner and Analyze path.
+	answer := fmt.Sprintf(`{"kind":"actionable","reason":"settlement request","issues":[{"title":"Settle order 42","system_id":%q,"owner_id":%q,"evidence_ids":[%q]}]}`,
+		rev.Systems[0].ID, rev.Systems[0].PrimaryOwner.ID, detail.Revision.ID)
+	event, err := json.Marshal(map[string]any{"type": "item.completed", "item": map[string]string{"type": "agent_message", "text": answer}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stub := filepath.Join(t.TempDir(), "codex")
+	script := "#!/bin/sh\ncase \" $* \" in\n*\" --version \"*) echo 'codex-cli 0.0.0-stub';;\n*\" login status \"*) echo 'Logged in';;\n*\" exec \"*) /bin/cat >/dev/null; printf '%s\\n' '" + string(event) + "' '{\"type\":\"turn.completed\"}';;\n*) exit 99;;\nesac\n"
+	if err := os.WriteFile(stub, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	a = app.New(db, oneMessageGraph(t), nil, decision.RunnerConfig{DataDir: directory, CodexPath: stub}, "test")
 	if err := db.Write(ctx, func(tx *sql.Tx) error {
 		_, err := tx.Exec(`CREATE TEMP TRIGGER targeted_fail_publication BEFORE INSERT ON decision_classifications BEGIN SELECT RAISE(ABORT, 'targeted failpoint'); END`)
 		return err
@@ -100,15 +116,11 @@ func TestTARGETEDCrashAfterProviderRunCreatesAtMostOneCase(t *testing.T) {
 		t.Fatal(err)
 	}
 	req := decision.Request{LogicalEmailID: detail.LogicalEmailID, MailboxID: detail.Item.ID, IdempotencyKey: "analysis-job:0"}
-	record, err := decision.AnalyzeWithStubRunner(t, *a.Decision, req, func(systems []registry.System, revisions []string) string {
-		return fmt.Sprintf(`{"kind":"actionable","reason":"settlement request","issues":[{"title":"Settle order 42","system_id":%q,"owner_id":%q,"evidence_ids":[%q]}]}`,
-			systems[0].ID, systems[0].PrimaryOwner.ID, revisions[0])
-	})
-	if err == nil || !strings.Contains(err.Error(), "targeted failpoint") {
+	if _, err := a.Decision.Analyze(ctx, access.System(), req); err == nil || !strings.Contains(err.Error(), "targeted failpoint") {
 		t.Fatalf("publication error = %v, want the failpoint", err)
 	}
-	if len(record.Issues) != 1 || scalar(t, db, `SELECT count(*) FROM decision_classifications`) != 0 || scalar(t, db, `SELECT count(*) FROM decision_finished_classifications`) != 1 {
-		t.Fatalf("journal state before restart: issues=%+v", record.Issues)
+	if scalar(t, db, `SELECT count(*) FROM decision_classifications`) != 0 || scalar(t, db, `SELECT count(*) FROM decision_finished_classifications`) != 1 {
+		t.Fatal("journal state before restart: want one journaled and no published classification")
 	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
@@ -123,7 +135,8 @@ func TestTARGETEDCrashAfterProviderRunCreatesAtMostOneCase(t *testing.T) {
 	if err := a.Decision.Recover(ctx, access.System()); err != nil {
 		t.Fatal(err)
 	}
-	// The same request replays the recovered record; the blocked runner is never consulted.
+	// The same request replays the recovered record; no CLI is configured now, so
+	// a second provider call would be BLOCKED rather than replayed.
 	replayed, err := a.Decision.Analyze(ctx, access.System(), req)
 	if err != nil || replayed.Kind != "actionable" || replayed.Disposition != decision.Review || len(replayed.Issues) != 1 {
 		t.Fatalf("recovered classification %+v: %v", replayed, err)

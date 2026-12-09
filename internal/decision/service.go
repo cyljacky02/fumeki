@@ -141,6 +141,14 @@ func (s Service) Analyze(ctx context.Context, actor access.Actor, req Request) (
 	var r processResult
 	var record Classification
 	status := "blocked"
+	if req.Admit != nil {
+		if err := req.Admit(ctx); err != nil {
+			if ctx.Err() != nil {
+				return Classification{}, ctx.Err()
+			}
+			probe.Status, probe.Reason = "BLOCKED", "mail left the analysis scope before the Codex call"
+		}
+	}
 	if probe.Status != "READY" {
 		record = classificationFor(basis, "unclassified", Deferred, probe.Reason)
 	} else {

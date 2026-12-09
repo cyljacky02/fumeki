@@ -269,6 +269,10 @@ func (a *App) runAnalysis(ctx context.Context, job jobs.Job) error {
 		outcome, runErr = a.Decision.Analyze(ctx, actor, decision.Request{
 			LogicalEmailID: detail.LogicalEmailID, MailboxID: input.ItemID,
 			IdempotencyKey: fmt.Sprintf("%s:%d", job.Key, job.RetryGeneration),
+			Admit: func(ctx context.Context) error {
+				_, err := a.Mail.CheckCandidate(ctx, actor, input.ItemID, input.Fingerprint)
+				return err
+			},
 		})
 		return runErr
 	})

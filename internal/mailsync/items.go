@@ -185,22 +185,35 @@ func observedFolders(item Item, scope Scope) []string {
 	return folders
 }
 
-// WithCandidate serializes use of candidate mail by an external operation
-// with scope changes. The callback must not start another scope-locked operation.
+// WithCandidate checks that the mail is a current candidate, then runs use
+// without holding the scope lock, so a long external operation (a Codex run)
+// never makes a scope change, and the intake waiting behind it, stall. The
+// operation must call CheckCandidate again immediately before it sends mail
+// anywhere; case commits re-check the observation scope.
 func (s *Service) WithCandidate(ctx context.Context, actor access.Actor, id, fingerprint string, use func(Item) error) error {
+	item, err := s.CheckCandidate(ctx, actor, id, fingerprint)
+	if err != nil {
+		return err
+	}
+	return use(item)
+}
+
+// CheckCandidate reports whether the item, at this fingerprint, is still a
+// candidate under the current scope, serialized with scope changes.
+func (s *Service) CheckCandidate(ctx context.Context, actor access.Actor, id, fingerprint string) (Item, error) {
 	s.scopeMu.RLock()
 	defer s.scopeMu.RUnlock()
 	item, err := s.Item(ctx, actor, id)
 	if err != nil {
-		return err
+		return Item{}, err
 	}
 	if item.Fingerprint != fingerprint {
-		return ErrStaleItem
+		return Item{}, ErrStaleItem
 	}
 	if !item.Candidate {
-		return ErrOutOfScope
+		return Item{}, ErrOutOfScope
 	}
-	return use(item)
+	return item, nil
 }
 
 func readItem(ctx context.Context, q rowQuerier, id string) (Item, error) {

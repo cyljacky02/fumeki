@@ -144,3 +144,30 @@ func TestDoctorProbeFailsClosedAndReportsFallbackDisabled(t *testing.T) {
 		t.Fatalf("probe = %+v: %v", p, err)
 	}
 }
+
+// TARGETED: the scope admission check runs immediately before the provider
+// call, so mail that left the analysis scope while the runner was probed is
+// deferred and never sent to Codex.
+func TestAnalyzeDefersMailThatLeftScopeBeforeTheProviderCall(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "db"), audit.Schema, registry.Schema, Schema, CompletionSchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := registry.Import(ctx, db, access.Operator(), strings.NewReader(miniRegistry)); err != nil {
+		t.Fatal(err)
+	}
+	s := Service{DB: db, Runner: RunnerConfig{CodexPath: "/bin/sh"}, Evidence: func(context.Context, access.Actor, string, string) ([]Evidence, error) {
+		return []Evidence{{RevisionID: "revision-1", Subject: "synthetic-subject", Text: "synthetic-body"}}, nil
+	}}
+	admitted := 0
+	req := Request{LogicalEmailID: "logical-email", MailboxID: "item", IdempotencyKey: "job-1", Admit: func(context.Context) error {
+		admitted++
+		return errors.New("mail is outside the current analysis scope")
+	}}
+	c, err := s.Analyze(ctx, access.System(), req)
+	if err != nil || admitted != 1 || c.Disposition != Deferred || !strings.Contains(c.Reason, "left the analysis scope") {
+		t.Fatalf("classification %+v (admit calls %d): %v", c, admitted, err)
+	}
+}

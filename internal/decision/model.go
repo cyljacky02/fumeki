@@ -119,6 +119,10 @@ type Request struct {
 	MailboxID      string `json:"mailbox_id"`
 	IdempotencyKey string `json:"idempotency_key"`
 	LedgerSeq      int64  `json:"ledger_seq,omitempty"`
+	// Admit, when set, re-checks that the mail is still in the analysis scope
+	// immediately before the provider call. Scope locks are not held across
+	// the call, so a scope change never waits for Codex.
+	Admit func(context.Context) error `json:"-"`
 }
 
 // Evidence includes only the mail content that this analysis needs. RevisionID

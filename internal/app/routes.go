@@ -185,7 +185,7 @@ func respond(w http.ResponseWriter, status int, value any, err error) error {
 		return web.Problem(http.StatusBadRequest, "invalid System Registry import: check system names, owner names and stable IDs")
 	case errors.Is(err, cases.ErrNotFound), errors.Is(err, mailsync.ErrNotFound):
 		return web.Problem(http.StatusNotFound, "record not found")
-	case errors.Is(err, cases.ErrConflict), errors.Is(err, cases.ErrAuthority), errors.Is(err, cases.ErrIdempotency), errors.Is(err, mailsync.ErrNoScope), errors.Is(err, evidence.ErrStale), errors.Is(err, ErrOutOfScope), errors.Is(err, mailsync.ErrOutOfScope), errors.Is(err, mailsync.ErrMailboxChanged), errors.Is(err, mailsync.ErrStaleItem), errors.Is(err, ErrRegistryRequired):
+	case errors.Is(err, cases.ErrConflict), errors.Is(err, cases.ErrAuthority), errors.Is(err, cases.ErrIdempotency), errors.Is(err, mailsync.ErrNoScope), errors.Is(err, evidence.ErrStale), errors.Is(err, ErrOutOfScope), errors.Is(err, mailsync.ErrOutOfScope), errors.Is(err, mailsync.ErrMailboxChanged), errors.Is(err, mailsync.ErrStaleItem), errors.Is(err, ErrRegistryRequired), errors.Is(err, ErrAlreadyAnalyzed):
 		return web.Problem(http.StatusConflict, err.Error())
 	case errors.Is(err, cases.ErrUnavailable):
 		return web.Problem(http.StatusServiceUnavailable, err.Error())

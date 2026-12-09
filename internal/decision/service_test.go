@@ -192,3 +192,22 @@ func TestPreflightIsSyntheticAndFailsClosed(t *testing.T) {
 		t.Fatalf("preflight prompt: %v", err)
 	}
 }
+
+// TARGETED (ER-08): an evidence loader can name why evidence is not ready
+// (for example a legacy schema 8 revision without its subject); the Deferred
+// record carries that reason instead of a generic one.
+func TestAnalyzeKeepsThePreciseEvidenceNotReadyReason(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "db"), audit.Schema, registry.Schema, Schema, CompletionSchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s := Service{DB: db, Evidence: func(context.Context, access.Actor, string, string) ([]Evidence, error) {
+		return nil, &EvidenceNotReady{Reason: "legacy evidence revision lacks its immutable subject"}
+	}}
+	c, err := s.Analyze(ctx, access.System(), Request{LogicalEmailID: "l", MailboxID: "m", IdempotencyKey: "k"})
+	if err != nil || c.Disposition != Deferred || c.Reason != "legacy evidence revision lacks its immutable subject" {
+		t.Fatalf("classification %+v: %v", c, err)
+	}
+}

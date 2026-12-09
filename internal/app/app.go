@@ -63,8 +63,11 @@ func (a *App) loadDecisionEvidence(ctx context.Context, actor access.Actor, logi
 	if err != nil {
 		return nil, err
 	}
-	if !detail.Item.Candidate || detail.LogicalEmailID != logicalID || detail.Revision == nil || detail.Revision.Subject == nil {
+	if !detail.Item.Candidate || detail.LogicalEmailID != logicalID || detail.Revision == nil {
 		return nil, nil
+	}
+	if detail.Revision.Subject == nil {
+		return nil, &decision.EvidenceNotReady{Reason: "legacy evidence revision (schema 8) lacks its immutable subject; analysis is deferred"}
 	}
 	return []decision.Evidence{{RevisionID: detail.Revision.ID, Subject: *detail.Revision.Subject, Text: detail.Revision.BodyText}}, nil
 }
@@ -234,13 +237,30 @@ func (a *App) QueueAnalysis(ctx context.Context, actor access.Actor, id string) 
 	}
 	input := analysisJob{ItemID: id, Fingerprint: item.Fingerprint, RegistryRevision: registered.ID}
 	key := fmt.Sprintf("%s:%s:%d", id, item.Fingerprint, registered.ID)
-	return a.DB.Write(ctx, func(tx *sql.Tx) error { return jobs.Enqueue(ctx, tx, "analysis", key, input, 10) })
+	var existing jobs.Job
+	var inserted bool
+	if err := a.DB.Write(ctx, func(tx *sql.Tx) error {
+		existing, inserted, err = jobs.Submit(ctx, tx, "analysis", key, input, 10)
+		return err
+	}); err != nil || inserted {
+		return err
+	}
+	// The operator asked again for the same mail revision and Registry.
+	switch existing.State {
+	case "needs_attention":
+		return jobs.Requeue(ctx, a.DB, existing.ID) // A new retry generation is a new Decision Basis.
+	case "succeeded":
+		return ErrAlreadyAnalyzed
+	default:
+		return nil // Already queued, running or waiting to retry.
+	}
 }
 
 var (
 	ErrOutOfScope       = errors.New("mail is outside the current analysis scope")
 	ErrRegistryRequired = errors.New("import a System Registry before requesting analysis")
 	ErrEvidencePending  = errors.New("mail body is pending; check evidence jobs and retry")
+	ErrAlreadyAnalyzed  = errors.New("this mail revision was already analyzed with the current System Registry; see the Review queue")
 )
 
 func (a *App) runAnalysis(ctx context.Context, job jobs.Job) error {

@@ -35,7 +35,16 @@ type Server struct {
 	mux      *http.ServeMux
 	mu       sync.Mutex
 	sessions map[string]session
+	denials  map[string]denialWindow
 }
+
+// denialWindow aggregates unauthenticated denial audits per reason.
+type denialWindow struct {
+	start      time.Time
+	suppressed int
+}
+
+const denialAuditWindow = time.Minute
 
 type Handler func(http.ResponseWriter, *http.Request, access.Actor) error
 
@@ -162,16 +171,39 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) deny(w http.ResponseWriter, r *http.Request, status int, message string) {
-	actor := "unauthenticated"
+	actor, action := "unauthenticated", "http:"+message
 	if _, _, ok := s.authenticate(r); ok {
 		actor = access.Operator().ID
+	} else if suppressed, record := s.admitDenialAudit(message, time.Now()); !record {
+		writeError(w, Problem(status, message))
+		return
+	} else if suppressed > 0 {
+		action = fmt.Sprintf("%s (+%d earlier denials not recorded individually)", action, suppressed)
 	}
 	// Use a constant resource descriptor because an unauthenticated URL can contain arbitrary data.
-	if err := audit.Append(r.Context(), s.db, audit.Record{Actor: actor, Scope: "local", Action: "http:" + message, Resource: "local-api", Outcome: "denied"}); err != nil {
+	if err := audit.Append(r.Context(), s.db, audit.Record{Actor: actor, Scope: "local", Action: action, Resource: "local-api", Outcome: "denied"}); err != nil {
 		writeError(w, err)
 		return
 	}
 	writeError(w, Problem(status, message))
+}
+
+// admitDenialAudit records the first unauthenticated denial per reason in each
+// window, carrying the count suppressed during the previous window.
+func (s *Server) admitDenialAudit(message string, now time.Time) (int, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.denials == nil {
+		s.denials = make(map[string]denialWindow)
+	}
+	current, seen := s.denials[message]
+	if seen && now.Sub(current.start) < denialAuditWindow {
+		current.suppressed++
+		s.denials[message] = current
+		return 0, false
+	}
+	s.denials[message] = denialWindow{start: now}
+	return current.suppressed, true
 }
 
 func Decode(w http.ResponseWriter, r *http.Request, out any) error {

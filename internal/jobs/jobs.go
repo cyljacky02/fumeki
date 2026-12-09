@@ -50,6 +50,26 @@ func Enqueue(ctx context.Context, tx *sql.Tx, kind, key string, payload any, pri
 	return err
 }
 
+// Submit enqueues a job, or reports the existing job with the same key and
+// whether this call inserted it.
+func Submit(ctx context.Context, tx *sql.Tx, kind, key string, payload any, priority int) (Job, bool, error) {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return Job{}, false, err
+	}
+	result, err := tx.ExecContext(ctx, `INSERT INTO jobs(kind,job_key,payload,priority) VALUES(?,?,?,?) ON CONFLICT(kind,job_key) DO NOTHING`, kind, key, string(body), priority)
+	if err != nil {
+		return Job{}, false, err
+	}
+	inserted, err := result.RowsAffected()
+	if err != nil {
+		return Job{}, false, err
+	}
+	j := Job{Kind: kind, Key: key}
+	err = tx.QueryRowContext(ctx, `SELECT id,attempts,state,reason FROM jobs WHERE kind=? AND job_key=?`, kind, key).Scan(&j.ID, &j.Attempts, &j.State, &j.Reason)
+	return j, inserted == 1, err
+}
+
 func Recover(ctx context.Context, db *store.DB) error {
 	return db.Write(ctx, func(tx *sql.Tx) error {
 		// The instance lock precludes other live workers at startup.

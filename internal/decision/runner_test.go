@@ -260,3 +260,28 @@ func TestFinalMessageAdmitsOnlyAgentMessagesAndReasoning(t *testing.T) {
 		t.Error("error event was admitted")
 	}
 }
+
+// TARGETED (ER-12): per-run directories left by a crash are removed at
+// startup once they are older than any live run could be; fresh ones stay.
+func TestSweepRemovesOnlyStaleRunDirectories(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	stale, fresh, other := filepath.Join(tmp, "fumeki-codex-1"), filepath.Join(tmp, "fumeki-codex-2"), filepath.Join(tmp, "unrelated")
+	for _, dir := range []string{stale, fresh, other} {
+		if err := os.MkdirAll(filepath.Join(dir, "work"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := time.Now().Add(-time.Hour)
+	for _, path := range []string{stale, other} {
+		if err := os.Chtimes(path, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sweepRunDirectories(10 * time.Minute)
+	for path, want := range map[string]bool{stale: false, fresh: true, other: true} {
+		if _, err := os.Stat(path); (err == nil) != want {
+			t.Errorf("%s exists=%v, want %v", path, err == nil, want)
+		}
+	}
+}

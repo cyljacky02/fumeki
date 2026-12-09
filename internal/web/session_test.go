@@ -95,3 +95,36 @@ func TestLocalSessionOriginAndCSRF(t *testing.T) {
 }
 
 func strconvQuote(value string) string { data, _ := json.Marshal(value); return string(data) }
+
+// TARGETED (ER-10): any web page can send cross-site requests to loopback.
+// Unauthenticated rejections are still refused every time, but each reason is
+// audited at most once per window with a count, so they cannot grow the
+// append-only audit table without bound.
+func TestUnauthenticatedDenialAuditsAreAggregated(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "data"), audit.Schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	server, err := web.New(db, "127.0.0.1:10971")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.Route("POST /api/v1/test", func(w http.ResponseWriter, r *http.Request, actor access.Actor) error {
+		return web.JSON(w, http.StatusOK, struct{}{})
+	})
+	for i := 0; i < 500; i++ {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:10971/api/v1/test", strings.NewReader(`{}`))
+		req.Header.Set("Origin", "https://evil.example")
+		res := httptest.NewRecorder()
+		server.ServeHTTP(res, req)
+		if res.Code != http.StatusForbidden {
+			t.Fatalf("request %d = %d", i, res.Code)
+		}
+	}
+	var rows int
+	if err := db.Read.QueryRow(`SELECT count(*) FROM audit_records WHERE outcome='denied'`).Scan(&rows); err != nil || rows != 1 {
+		t.Fatalf("denial audit rows = %d (want 1 aggregated): %v", rows, err)
+	}
+}

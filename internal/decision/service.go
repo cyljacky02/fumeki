@@ -128,7 +128,10 @@ func (s Service) Analyze(ctx context.Context, actor access.Actor, req Request) (
 		if errors.Is(err, access.ErrDenied) {
 			return Classification{}, err
 		}
-		if err != nil {
+		var notReady *EvidenceNotReady
+		if errors.As(err, &notReady) {
+			deferred, evidence = notReady.Reason, nil
+		} else if err != nil {
 			deferred = "evidence could not be loaded"
 			evidence = nil
 		} else {
@@ -337,6 +340,12 @@ func (s Service) newBasis(ctx context.Context, req Request) (Basis, error) {
 	return basis, nil
 }
 
+// EvidenceNotReady lets an evidence loader defer analysis with a precise,
+// non-sensitive reason.
+type EvidenceNotReady struct{ Reason string }
+
+func (e *EvidenceNotReady) Error() string { return e.Reason }
+
 func evidenceStatus(evidence []Evidence) ([]string, string) {
 	revisions := make([]string, 0, len(evidence))
 	seen := make(map[string]bool)
@@ -437,6 +446,7 @@ func (s Service) Recover(ctx context.Context, actor access.Actor) error {
 	if err := access.Check(ctx, s.DB, actor, "work", mailboxResource("decision-recovery"), false); err != nil {
 		return err
 	}
+	sweepRunDirectories(2 * s.Runner.deadline())
 	return s.publishFinished(ctx, "")
 }
 

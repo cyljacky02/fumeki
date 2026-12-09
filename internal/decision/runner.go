@@ -108,6 +108,17 @@ func prepareEnvironment(cfg RunnerConfig) (*runEnvironment, error) {
 
 func (e *runEnvironment) close() { _ = os.RemoveAll(e.root) }
 
+// sweepRunDirectories removes per-run directories that a crash left behind.
+// Only directories older than maxAge are removed, so a concurrent run is safe.
+func sweepRunDirectories(maxAge time.Duration) {
+	matches, _ := filepath.Glob(filepath.Join(os.TempDir(), "fumeki-codex-*"))
+	for _, path := range matches {
+		if info, err := os.Lstat(path); err == nil && info.IsDir() && time.Since(info.ModTime()) > maxAge {
+			_ = os.RemoveAll(path)
+		}
+	}
+}
+
 // environ passes only what the CLI needs: no tokens, proxies or app settings.
 func (e *runEnvironment) environ() []string {
 	env := []string{"PATH=/usr/bin:/bin", "LANG=C", "HOME=" + e.home, "TMPDIR=" + e.root}

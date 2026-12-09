@@ -1,0 +1,128 @@
+package decision
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/cyljacky02/fumeki/internal/access"
+	"github.com/cyljacky02/fumeki/internal/audit"
+	"github.com/cyljacky02/fumeki/internal/registry"
+	"github.com/cyljacky02/fumeki/internal/store"
+)
+
+const miniRegistry = `{"systems":[{"id":"billing","name":"Billing","primary_owner":{"id":"alice","name":"Alice"}}]}`
+
+func TestAnalyzePersistsBasisAndFailsClosedWithoutLauncher(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "db")
+	db, err := store.Open(ctx, dir, audit.Schema, registry.Schema, Schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rev, err := registry.Import(ctx, db, access.Operator(), strings.NewReader(miniRegistry))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := Service{DB: db, Runner: RunnerConfig{CodexPath: "/bin/sh"}, Evidence: func(context.Context, access.Actor, string, string) ([]Evidence, error) {
+		return []Evidence{{RevisionID: "revision-1", Subject: "synthetic-subject", Text: "synthetic-body"}}, nil
+	}}
+	req := Request{LogicalEmailID: "logical-email", MailboxID: "representative-item", IdempotencyKey: "job-1"}
+	c, err := s.Analyze(ctx, access.System(), req)
+	if err != nil || c.Disposition != Deferred || !strings.Contains(c.Reason, "separate OS user launcher") {
+		t.Fatalf("blocked classification %+v: %v", c, err)
+	}
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		basis, err := GetBasisTx(ctx, tx, access.Operator(), c.BasisID)
+		if err != nil {
+			return err
+		}
+		schema := string(basis.RenderedSchema)
+		if basis.RegistryRevision != rev.ID || basis.PromptVersion != PromptVersion || len(basis.EvidenceRevisions) != 1 || basis.EvidenceRevisions[0] != "revision-1" ||
+			!strings.Contains(string(basis.CandidateView), "Billing") || !strings.Contains(schema, `"enum":["billing"]`) || !strings.Contains(schema, `"enum":["alice"]`) || !strings.Contains(schema, `"enum":["revision-1"]`) || strings.Contains(schema, "synthetic-body") {
+			t.Fatalf("unexpected decision basis %+v", basis)
+		}
+		_, err = GetProposalTx(ctx, tx, access.Operator(), c.BasisID)
+		if !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("blocked basis unexpectedly has a proposal: %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := store.Open(ctx, dir, audit.Schema, registry.Schema, Schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	s.DB, s.Evidence = reopened, nil // The first outcome remains authoritative on replay.
+	replayed, err := s.Analyze(ctx, access.System(), req)
+	if err != nil || replayed.BasisID != c.BasisID || replayed.Reason != c.Reason {
+		t.Fatalf("replayed classification %+v: %v", replayed, err)
+	}
+	rows, err := s.List(ctx, access.Operator(), "representative-item")
+	if err != nil || len(rows) != 1 || rows[0].BasisID != c.BasisID {
+		t.Fatalf("classification queue %+v: %v", rows, err)
+	}
+}
+
+func TestInterruptedAttemptRemainsVisibleAfterRestart(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "db")
+	db, err := store.Open(ctx, dir, audit.Schema, registry.Schema, Schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s := Service{DB: db}
+	req := Request{LogicalEmailID: "logical-email", MailboxID: "representative-item", IdempotencyKey: "job-1"}
+	basis, err := s.newBasis(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := renderBasis(&basis, candidateView{Systems: []registry.System{}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.persistBasis(ctx, basis, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.persistAttempt(ctx, basis.ID, "provider-config", ProbeResult{CLIVersion: "codex-cli 0.172.0"}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	// Force the result/classification transaction to fail after inserting its
+	// provider run. This is the storage state of an interrupted write.
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.Exec(`CREATE TRIGGER test_fail_classification BEFORE INSERT ON decision_classifications BEGIN SELECT RAISE(ABORT, 'test failpoint'); END`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c := classificationFor(basis, "no_case", Review, "test response")
+	if err := s.finishAttempt(ctx, basis.ID, "provider-config", time.Now(), "completed", processResult{}, c); err == nil {
+		t.Fatal("expected the result transaction failpoint")
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s.DB, err = store.Open(ctx, dir, audit.Schema, registry.Schema, Schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.DB.Close()
+	c, err = s.Analyze(ctx, access.System(), req)
+	if err != nil || c.Disposition != Deferred || c.BasisID != basis.ID || !strings.Contains(c.Reason, "interrupted") {
+		t.Fatalf("interrupted classification %+v: %v", c, err)
+	}
+	var attempts, results int
+	if err := s.DB.Read.QueryRow(`SELECT (SELECT count(*) FROM decision_provider_attempts), (SELECT count(*) FROM decision_provider_runs)`).Scan(&attempts, &results); err != nil || attempts != 1 || results != 0 {
+		t.Fatalf("persisted attempts %d and results %d: %v", attempts, results, err)
+	}
+}

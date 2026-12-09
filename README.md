@@ -14,4 +14,31 @@ A standalone, local, Live-first MailOps product. It reads the operator's existin
 | Owner decisions | [docs/agents/decisions.md](docs/agents/decisions.md) |
 | Research notes | [research/](research/) |
 
-Status: planning complete; implementation has not started (M1 is next, see spec §7).
+## Build and run M1
+
+The verified target is macOS arm64. Use Go 1.25 or newer, the macOS command-line tools for Keychain access, and Node 22.12+ for rebuilding the embedded UI.
+
+```sh
+npm --prefix ui ci
+npm --prefix ui run typecheck
+npm --prefix ui run build
+CGO_ENABLED=1 go build -o /tmp/mailops ./cmd/mailops
+/tmp/mailops doctor
+/tmp/mailops serve
+```
+
+Open the loopback URL printed by `serve` and enter the local sign-in key from that terminal. Start a new process with the same data directory to verify restart persistence. The default on macOS is `~/Library/Application Support/MailOps`. To use a separate location, pass `-data-dir` on every command. The location must be private and outside a Git repository.
+
+### Connect Graph and Codex
+
+Stop `serve` before running `setup`. Use your tenant-approved Entra public client with delegated `Mail.Read` and device-code sign-in. Sign in as the intended mailbox owner. Setup asks which folders and recent window to observe and can import a JSON System Registry. The Registry page documents the JSON format and supports importing a new revision.
+
+```sh
+/tmp/mailops setup -tenant <tenant-id> -client-id <public-client-id>
+```
+
+For Codex, provision a distinct, non-root local runner account with a private, dedicated `CODEX_HOME`. Install Codex in a location executable by that account, sign in to Codex normally as that account, and configure an administrator-approved non-interactive launcher. `setup` accepts `-codex-path`, `-codex-home`, `-runner-user`, and `-runner-uid`. The app uses `/usr/bin/sudo -n -u` for that launcher. Run `doctor` to verify credentials and the isolation canary before analyzing real mail. Analysis stays blocked if the runner cannot demonstrate isolation. Obtain applicable authorization for the real mail you select for Codex.
+
+From Setup & Doctor, run bounded intake and wait for it to finish. In Mail Inbox, select an actionable candidate and request analysis. In Review, confirm or correct each proposed issue, explicitly mark a Verified Annotation, and create the Mail Case. Open the case and confirm a matching reply if it addresses that issue. Restart MailOps, sign in again, and reopen the case to verify the saved evidence and history.
+
+The implementation and acceptance status are tracked in issue [#20](https://github.com/cyljacky02/fumeki/issues/20) and [the M1 evidence record](docs/m1-evidence.md).

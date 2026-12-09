@@ -56,6 +56,18 @@ Panel: `gpt-6.2-sol.md`, `claude-fable-5-2.md`. Lead: `lead.md` (written before 
 - **Positions:** fable flags this as the top hidden problem; GPT recommends "actual filesystem and credential isolation and disable command execution". Neither proposes (b) or (c).
 - **Recommended default: (a)**, recorded as an accepted residual risk with the canary check as a hard M1 gate.
 
+
+### E1 follow-up (lead, after council)
+- **Verified locally (codex-cli 0.172.0, macOS arm64):**
+  - `codex sandbox cat <outside-cwd file>` prints the canary, so the default sandbox can read outside cwd.
+  - Wrapping codex in an outer `sandbox-exec` profile blocks the canary for plain processes. It also makes Codex's own sandbox fail: `sandbox-exec: sandbox_apply: Operation not permitted`, because nested seatbelt is not allowed.
+  - So "outer seatbelt around Codex" cannot be combined with Codex's own sandbox. Under it, tool commands would fail. That may be acceptable fail-closed behaviour, but it is unverified.
+- **Not verifiable here:** `codex exec` returned 401 because Codex is not logged in on this machine. Logging in is an owner action.
+- **Revised recommendation for E1(a), in order:**
+  1. Run Codex as a separate OS user that has no read permission on the MailOps data directory and credentials. File permissions don't depend on seatbelt nesting.
+  2. Alternatively, use Codex's own deny-root permission profile via `-c`. It is beta, and it is unverified whether `exec` honours it.
+- **M1 gate:** one authenticated `codex exec` with a synthetic canary prompt (no mail) must report "permission denied" for the data directory. Cost: one model call.
+
 ## Dissent and unknowns
 
 - GPT would allow Evidence writes inside the page transaction via transaction-scoped writers. Fable puts Logical Email dedup one job later. Both satisfy Q73. Decided for the layer cut (smaller page transaction, Evidence testable by value); reversible.

@@ -37,7 +37,7 @@ Nine candidates from the architecture review were tested by four councils. Each 
 
 | ID | Question | Needed by | Recommended default |
 |---|---|---|---|
-| E1 | Codex has no supported tool-free mode (openai/codex#58662, NOT_PLANNED). Is "isolated runner" satisfied by OS-enforced isolation plus a doctor canary gate, with residual risk accepted? | M1 | Yes: deny-root profile, empty per-request workdir, dedicated `CODEX_HOME`, `--ephemeral`, canary check must fail-closed |
+| E1 | Codex has no supported tool-free mode; an outer seatbelt breaks Codex's own sandbox (nested `sandbox_apply` fails, verified locally) (openai/codex#58662, NOT_PLANNED). Is "isolated runner" satisfied by OS-enforced isolation plus a doctor canary gate, with residual risk accepted? | M1 | Yes: run Codex as a separate OS user with no access to the data dir (or use the deny-root profile), empty per-request workdir, dedicated `CODEX_HOME`, `--ephemeral`, canary check must fail-closed |
 | E2 | May the UI say "breached" when private replies are structurally unobservable? | M4 | Use "no observed reply — overdue" until the M1 reply-visibility probe shows most replies are observable |
 | E3 | 7 SLA semantics questions: pause vs reminders, reopen anchor, merge obligations, priority change, non-mail progress, resolved-pending-closure, closed-unanswered | M4 | See `arch-time-coverage/decision.md` E3 |
 | E4 | Should unique, header-validated reply links apply provisionally in MVP? | M3 (M1 for schema) | Yes, as `source=rule, confirmed=0`, visible in review |

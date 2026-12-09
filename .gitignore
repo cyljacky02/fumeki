@@ -1,0 +1,6 @@
+# Agent working state and local-only planning artifacts (planning lives in GitHub issues)
+.discovery/
+council/
+MAP.md
+IMPLEMENTATION-SPEC.md
+tickets/

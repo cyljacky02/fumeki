@@ -254,3 +254,29 @@ func TestProtectedPathsIncludeAppHomeAndPrivateTemp(t *testing.T) {
 		}
 	}
 }
+
+// The post-run guard is an allowlist: only agent messages and reasoning may
+// appear, because Codex emits tool items (collab_tool_call, todo_list, image
+// generation and future types) that a denylist would silently accept.
+func TestFinalMessageAdmitsOnlyAgentMessagesAndReasoning(t *testing.T) {
+	answer := `{"type":"item.completed","item":{"type":"agent_message","text":"{\"kind\":\"no_case\"}"}}`
+	stream := func(lines ...string) []byte {
+		return []byte(strings.Join(append(append([]string{`{"type":"thread.started","thread_id":"t"}`, `{"type":"turn.started"}`}, lines...), answer, `{"type":"turn.completed","usage":{}}`), "\n"))
+	}
+	if got, err := finalMessage(stream(`{"type":"item.completed","item":{"type":"reasoning","text":"thinking"}}`)); err != nil || string(got) != `{"kind":"no_case"}` {
+		t.Fatalf("reasoning stream = %q, %v", got, err)
+	}
+	for _, item := range []string{"collab_tool_call", "todo_list", "image_generation", "command_execution", "mcp_tool_call", "web_search", "file_change", "some_future_tool"} {
+		for _, phase := range []string{"item.started", "item.updated", "item.completed"} {
+			if _, err := finalMessage(stream(fmt.Sprintf(`{"type":%q,"item":{"type":%q}}`, phase, item))); err == nil {
+				t.Errorf("%s %s was admitted", phase, item)
+			}
+		}
+	}
+	if _, err := finalMessage(stream(`{"type":"unknown.event"}`)); err == nil {
+		t.Error("unknown top-level event was admitted")
+	}
+	if _, err := finalMessage(stream(`{"type":"error","message":"x"}`)); err == nil {
+		t.Error("error event was admitted")
+	}
+}

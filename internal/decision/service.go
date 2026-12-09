@@ -32,6 +32,55 @@ func (s Service) Probe(ctx context.Context, actor access.Actor) (ProbeResult, er
 	return result, nil
 }
 
+// PreflightResult reports one synthetic classification through the real
+// runner path: launcher, canary, signed-in exec flags, schema and parser.
+type PreflightResult struct {
+	Probe  ProbeResult `json:"probe"`
+	Status string      `json:"status"`
+	Reason string      `json:"reason"`
+	Issues int         `json:"issues"`
+}
+
+var preflightView = candidateView{Systems: []registry.System{
+	{ID: "preflight-billing", Name: "Billing (synthetic)", PrimaryOwner: registry.Owner{ID: "preflight-owner-a", Name: "Owner A (synthetic)"}},
+	{ID: "preflight-portal", Name: "Portal (synthetic)", PrimaryOwner: registry.Owner{ID: "preflight-owner-b", Name: "Owner B (synthetic)"}},
+}}
+
+var preflightEvidence = []Evidence{{RevisionID: "preflight-rev", Subject: "Two problems (synthetic preflight)",
+	Text: "This is a synthetic MailOps preflight message.\n1) Invoice INV-0001 shows the wrong amount.\n2) I cannot sign in to the customer portal."}}
+
+// Preflight makes one provider call with synthetic input only. It persists
+// nothing and never reads mail; use it before analyzing real mail.
+func (s Service) Preflight(ctx context.Context, actor access.Actor) (PreflightResult, error) {
+	probe, err := s.Probe(ctx, actor)
+	if err != nil {
+		return PreflightResult{}, err
+	}
+	result := PreflightResult{Probe: probe, Status: "blocked", Reason: probe.Reason}
+	if probe.Status != "READY" {
+		return result, nil
+	}
+	env, err := s.environment()
+	if err != nil {
+		result.Reason = err.Error()
+		return result, nil
+	}
+	defer env.close()
+	basis := Basis{ID: "preflight", EvidenceRevisions: []string{"preflight-rev"}}
+	if err := renderBasis(&basis, preflightView); err != nil {
+		return PreflightResult{}, err
+	}
+	prompt, err := renderPrompt(preflightView, preflightEvidence)
+	if err != nil {
+		return PreflightResult{}, err
+	}
+	callCtx, done := context.WithTimeout(ctx, s.Runner.deadline())
+	defer done()
+	status, record := finishAnalysis(basis, preflightView, env.execute(callCtx, basis.RenderedSchema, prompt))
+	result.Status, result.Reason, result.Issues = status, record.Reason, len(record.Issues)
+	return result, nil
+}
+
 // The deny-root permission-profile fallback (E1) has no code path: its signed-in
 // canary has not been verified, so Doctor states that it is disabled.
 const fallbackStatus = "disabled"

@@ -301,7 +301,8 @@ func (e *runEnvironment) execute(ctx context.Context, schema, prompt []byte) pro
 // use, hooks). Any tool event is still rejected after the run; this removes the
 // tools before untrusted mail can ask for them. Verified with codex-cli 0.172.0.
 var disabledFeatures = []string{"apps", "plugins", "remote_plugin", "browser_use", "browser_use_external",
-	"in_app_browser", "computer_use", "hooks", "memories", "skill_mcp_dependency_install"}
+	"in_app_browser", "computer_use", "hooks", "memories", "skill_mcp_dependency_install",
+	"image_generation", "multi_agent", "multi_agent_v2", "view_image"}
 
 func (c RunnerConfig) deadline() time.Duration {
 	if c.Timeout > 0 {

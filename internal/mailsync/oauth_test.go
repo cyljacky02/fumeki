@@ -15,7 +15,7 @@ func TestTokenScopeAdmission(t *testing.T) {
 		want   FailureKind
 	}{
 		{[]string{"openid", "profile", "offline_access", "https://graph.microsoft.com/Mail.Read"}, ""},
-		{[]string{"Mail.Read", "User.Read", "email", "Calendars.Read", "Mail.ReadBasic", "User.ReadBasic.All", "MailboxSettings.Read", "Mail.Read.Shared"}, ""},
+		{[]string{"Mail.Read", "User.Read", "email", "Calendars.Read", "Mail.ReadBasic", "User.ReadBasic.All", "MailboxSettings.Read", "Mail.Read.Shared", "Files.Read.Selected"}, ""},
 		{[]string{"User.Read"}, FailureDenied},
 		{[]string{"Mail.Read", "Mail.ReadWrite"}, FailureWriteScope},
 		{[]string{"Mail.Read", "Mail.Send"}, FailureWriteScope},

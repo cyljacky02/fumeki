@@ -289,7 +289,7 @@ func readOnlyScope(name string) bool {
 		return false
 	}
 	switch strings.Join(parts[1:], ".") {
-	case "read", "readbasic", "read.all", "readbasic.all", "read.shared", "readbasic.shared":
+	case "read", "readbasic", "read.all", "readbasic.all", "read.shared", "readbasic.shared", "read.selected":
 		return true
 	}
 	return false

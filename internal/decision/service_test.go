@@ -171,3 +171,22 @@ func TestAnalyzeDefersMailThatLeftScopeBeforeTheProviderCall(t *testing.T) {
 		t.Fatalf("classification %+v (admit calls %d): %v", c, admitted, err)
 	}
 }
+
+// TARGETED: the synthetic preflight sends no mail and stays BLOCKED without a
+// verified runner, so Doctor can exercise the real exec path before any mail.
+func TestPreflightIsSyntheticAndFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "db"), audit.Schema, registry.Schema, Schema, CompletionSchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	p, err := Service{DB: db, Runner: RunnerConfig{CodexPath: "/bin/sh"}}.Preflight(ctx, access.Operator())
+	if err != nil || p.Status != "blocked" || p.Probe.Status != "BLOCKED" || !strings.Contains(p.Reason, "separate OS user launcher") {
+		t.Fatalf("preflight = %+v: %v", p, err)
+	}
+	prompt, err := renderPrompt(preflightView, preflightEvidence)
+	if err != nil || !strings.Contains(string(prompt), "synthetic") {
+		t.Fatalf("preflight prompt: %v", err)
+	}
+}

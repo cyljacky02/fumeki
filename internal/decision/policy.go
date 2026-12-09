@@ -60,6 +60,8 @@ func renderPrompt(view candidateView, evidence []Evidence) ([]byte, error) {
 
 // Codex --json emits item.completed agent messages and a terminal turn event.
 // Require a successful terminal event and only take the final agent message.
+// Item and event types are an allowlist: any tool item (command, MCP, web,
+// collaboration, plan, image or a future type) rejects the whole result.
 func finalMessage(events []byte) ([]byte, error) {
 	reader := bufio.NewScanner(bytes.NewReader(events))
 	reader.Buffer(make([]byte, 4096), maxOutputBytes)
@@ -71,7 +73,7 @@ func finalMessage(events []byte) ([]byte, error) {
 		}
 		var event struct {
 			Type string `json:"type"`
-			Item struct {
+			Item *struct {
 				Type string `json:"type"`
 				Text string `json:"text"`
 			} `json:"item"`
@@ -79,25 +81,30 @@ func finalMessage(events []byte) ([]byte, error) {
 		if err := json.Unmarshal(reader.Bytes(), &event); err != nil || event.Type == "" {
 			return nil, errors.New("invalid Codex JSON event stream")
 		}
-		switch event.Item.Type {
-		case "command_execution", "mcp_tool_call", "web_search", "file_change", "tool_call":
-			return nil, errors.New("Codex attempted tool use during classification")
+		if completed {
+			return nil, errors.New("unexpected Codex event after turn completion")
 		}
 		switch event.Type {
-		case "turn.failed":
-			return nil, errors.New("Codex reported a failed turn")
+		case "thread.started", "turn.started":
 		case "turn.completed":
-			if completed {
-				return nil, errors.New("duplicate Codex turn completion")
-			}
 			completed = true
-		case "turn.started", "item.completed":
-			if completed {
-				return nil, errors.New("unexpected Codex event after turn completion")
+		case "turn.failed", "error":
+			return nil, errors.New("Codex reported a failed turn")
+		case "item.started", "item.updated", "item.completed":
+			if event.Item == nil {
+				return nil, errors.New("invalid Codex item event")
 			}
-			if event.Item.Type == "agent_message" {
-				message = event.Item.Text
+			switch event.Item.Type {
+			case "reasoning":
+			case "agent_message":
+				if event.Type == "item.completed" {
+					message = event.Item.Text
+				}
+			default:
+				return nil, fmt.Errorf("Codex used a tool or unsupported item (%.40s) during classification", event.Item.Type)
 			}
+		default:
+			return nil, fmt.Errorf("unsupported Codex event (%.40s)", event.Type)
 		}
 	}
 	if err := reader.Err(); err != nil || !completed || message == "" {

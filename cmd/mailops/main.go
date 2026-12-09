@@ -68,6 +68,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	var runnerUID *int
 	var reauth *bool
 	var port *int
+	var preflight *bool
 	switch args[0] {
 	case "serve":
 		port = fs.Int("port", 10971, "loopback HTTP port (0 chooses an available port)")
@@ -81,6 +82,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		runnerUID = fs.Int("runner-uid", -1, "Unix UID of the distinct runner account")
 		reauth = fs.Bool("reauth", false, "start a fresh delegated Graph login")
 	case "doctor":
+		preflight = fs.Bool("codex-preflight", false, "also run one synthetic classification through the real Codex runner (no mail is read or sent)")
 	default:
 		return errors.New("use mailops serve, setup, or doctor")
 	}
@@ -147,7 +149,16 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	}
 	a := app.New(db, mailsync.NewGraph(tokens, nil), auth, cfg.runner(db.Dir), buildVersion())
 	if args[0] == "doctor" {
-		return doctor(ctx, out, a)
+		if err := doctor(ctx, out, a); err != nil || !*preflight {
+			return err
+		}
+		result, err := a.Decision.Preflight(ctx, access.Operator())
+		if err != nil {
+			return err
+		}
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		return enc.Encode(map[string]any{"codex_preflight": result})
 	}
 	return serve(ctx, out, a, *port)
 }

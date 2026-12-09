@@ -1,0 +1,25 @@
+# Cross-platform `store` private-storage seam and Codex process supervisor
+
+Supporting Windows (LIVE A01), Linux, containers, and macOS dev from one codebase without weakening ADR 0003, ADR 0008, or ADR 0009 requires two platform seams built purely on Go stdlib and `golang.org/x/sys`:
+
+1. **Private storage and single-instance lock (`internal/store`):**
+   - `store` deepens to own all private files inside `db.Dir` (`db.Path()`, `db.ReadPrivateFile`, `db.WritePrivateFile`), external secret-file validation (`store.ReadSecretFile`, `store.WritePrivateNewFile`), and cross-platform SQLite file URIs (`store.SQLiteURI`, formatting Windows paths as `file:///C:/...`). `cmd/mailops` (`config.json`) and `internal/mailsync` (`.dpapi`/`.sealed`) delegate to `store` instead of duplicating POSIX mode checks.
+   - **Windows (`platform_windows.go`):** Acquires single-instance locks via `LockFileEx` (`LOCKFILE_EXCLUSIVE_LOCK|LOCKFILE_FAIL_IMMEDIATELY` with share flags so Windows Defender reads do not masquerade as `ErrLocked`). Hardens `db.Dir` and files with a protected NTFS DACL (`D:P` + `(OICI)` inheritance) allowing only `{CurrentUser, NT AUTHORITY\SYSTEM, BUILTIN\Administrators}`, explicitly setting `Owner = CurrentUser` on creation (avoiding UAC elevated-setup / non-elevated-serve lockouts), verifying open handles via `FILE_FLAG_OPEN_REPARSE_POINT`, `GetDriveType != DRIVE_REMOTE`, `FILE_PERSISTENT_ACLS`, `NumberOfLinks == 1`, and `GetSecurityInfo` + `windows.GetAce`, setting `FILE_ATTRIBUTE_NOT_CONTENT_INDEXED`, and retrying atomic rename briefly on `ERROR_SHARING_VIOLATION`. Default Windows data directory uses `%LOCALAPPDATA%\MailOps` rather than roaming `%APPDATA%`.
+   - **Unix / Linux / Containers (`platform_unix.go`, `platform_linux.go`):** Keeps `0700`/`0600`, `O_NOFOLLOW`, `Nlink == 1`, UID check, and `unix.Flock`. Fails closed without auto-`chmod` on existing mis-owned or overly permissive container mounts, emitting exact remediation guidance. Rejects known network filesystems (`NFS`, `CIFS`, `SMB`, `SMB2`, `NCP`) via `unix.Statfs` on Linux. Evaluates default `dataDir()` lazily after flag parsing so `-data-dir` works in containers with unset `$HOME`.
+2. **Cross-platform Codex runner supervisor (`internal/decision`):**
+   - `runner.go` becomes build-tag-free; an internal 4-function seam (`validateCodexExecutable`, `buildRunEnv`, `runSupervisedProcess`, `platformResidualRisks`) has `runner_unix.go` and `runner_windows.go` adapters while keeping ADR 0009 best-effort execution (`isolation: false`).
+   - **Windows (`runner_windows.go`):** Requires a native `.exe` (rejects `.cmd`/`.bat` shims because `CreateProcessW` fails with `ERROR_BAD_EXE_FORMAT` and `cmd.exe /c` breaks `-c web_search="disabled"` quoting and introduces batch metacharacter injection). Supervises the CLI in a Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, no breakaway) attached atomically before execution via `CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW | CREATE_SUSPENDED`, Go 1.25 `cmd.Process.WithHandle` + `AssignProcessToJobObject`, and `CreateToolhelp32Snapshot`/`OpenThread`/`ResumeThread`, terminating the whole tree with `TerminateJobObject`. Passes a minimal Windows environment (`SystemRoot`, `WINDIR`, `SystemDrive`, minimal `PATH`, `USERPROFILE`, `HOME`, `APPDATA`/`LOCALAPPDATA` if present, `TEMP`/`TMP` = per-run root, optional `CODEX_HOME`).
+   - **Unix (`runner_unix.go`):** Keeps `Setsid` + `Kill(-pid, SIGKILL)`, adds the executable's non-world-writable directory and `/usr/local/bin` to scrubbed `PATH` (for container/npm installs), and falls back `HOME` to the per-run root when `CODEX_HOME` is configured and `$HOME` is unset in `--user` containers.
+   - **Tests (ADR 0003):** Shared fault-injection tests replace `#!/bin/sh` stubs and `/bin/ps` with a cross-platform Go stub executable reading scenario files from `CODEX_HOME` or the stub directory (preserving 100% real environment scrubbing) and verifying descendant tree-kill via a lock-holding child process.
+
+## Considered Options
+
+- **Auto-`chmod 0700` on existing container volume directories:** Rejected. Silently mutates unintended paths (such as a home directory) and masks prior exposure.
+- **Wrapping Windows `.cmd` shims with `cmd.exe /d /c`:** Rejected. Breaks embedded quotes (`-c web_search="disabled"`) under `syscall.EscapeArg` and introduces command-injection hazards.
+- **Assigning Windows Job Objects after unsuspended `cmd.Start()`:** Rejected. Leaves a startup race window where a child can spawn grandchildren or exit before Job attachment.
+- **Using `unsafe` struct layout hacks to extract Windows process handles from `os.Process`:** Rejected. Go 1.25's `os.Process.WithHandle` provides a safe, race-free handle directly.
+
+## Consequences
+
+- `CGO_ENABLED=0 GOOS=windows` and `CGO_ENABLED=0 GOOS=linux` both build the complete product binary and full test suites cleanly.
+- On Windows, Job Object supervision eliminates the Unix detached-process-group timeout leak (ER-06a), so Doctor's `residual_risks` reports platform-accurate risks while still reporting `mechanism: "best-effort"` and `isolation: false`.

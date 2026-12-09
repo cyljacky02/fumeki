@@ -62,3 +62,20 @@ Source: owner decision update "E1 Deferral and Implementation Scope Override", 2
   - when the hosting environment is chosen; or
   - at the Formal Release gate, where the isolation design and its mandatory verification must be decided; or
   - if a data-handling policy requires stronger isolation for a specific use.
+
+## 2026-12-09 — Cross-platform deployment targets: Windows, Linux and containers (partly supersedes E1 deferral scope)
+
+Source: owner requirement stated 2026-12-09 (captured in the cross-platform architecture review handoff).
+
+- **Decision:**
+  - macOS is the development environment only; it remains supported for local development.
+  - Test environments will be Windows or Linux.
+  - Deployment must support **Windows, Linux and containerised** environments at the same time from the same product codebase.
+  - All macOS/Unix-only product mechanisms (instance lock, private data directory and file hardening, Graph credential storage, Codex runner process control/environment, web listener/origin binding, and cross-platform tests) must be redesigned behind clean seams with real adapters for Windows, Linux and containers, without weakening security invariants.
+  - Partly supersedes the 2026-12-09 E1 deferral's "hosting environment is undecided" premise for product portability.
+  - **Codex isolation stays deferred (owner confirmed 2026-12-09):** E1 (OS/container Codex runner isolation) remains deferred to the Formal Release gate. Keep ADR 0009's best-effort, least-privilege controls and make them cross-platform across Windows, Linux, containers, and macOS dev.
+  - **LIVE A01 test OS (owner confirmed 2026-12-09):** Windows will run LIVE A01 acceptance (not macOS).
+- **Scope:** all product code, tests, build/packaging instructions, CI/verification evidence, and M1+ milestones.
+- **Reopen if:**
+  - a target platform is formally dropped or a new target platform is added; or
+  - organisational hosting standards constrain the supported runtime (e.g., managed cloud only or mandatory container-only deployment).

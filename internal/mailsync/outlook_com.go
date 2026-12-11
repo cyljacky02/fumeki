@@ -47,6 +47,7 @@ type outlookRequest struct {
 	Limit           int64  `json:"limit,omitempty"`
 	AttachmentIndex int    `json:"attachment_index,omitempty"`
 	SaveDir         string `json:"save_dir,omitempty"`
+	EventField      string `json:"event_field,omitempty"`
 }
 
 type outlookStoresResponse struct {
@@ -256,14 +257,14 @@ func (o *OutlookCOM) folders(ctx context.Context, expected Mailbox) ([]Folder, e
 
 // messages pages a date range with the same stable watermark scan as
 // incremental sync. Backfill uses it; it never advances a checkpoint.
-func (o *OutlookCOM) messages(ctx context.Context, expected Mailbox, folder string, start, end time.Time, next string) ([]graphMessage, string, error) {
+func (o *OutlookCOM) messages(ctx context.Context, expected Mailbox, folder, eventField string, start, end time.Time, next string) ([]graphMessage, string, error) {
 	if next == "" {
 		var err error
 		if next, err = o.beginSync(folder, "", start, 0); err != nil {
 			return nil, "", err
 		}
 	}
-	page, err := o.scan(ctx, expected, folder, next, start, end)
+	page, err := o.scan(ctx, expected, folder, eventField, next, start, end)
 	if err != nil {
 		return nil, "", err
 	}

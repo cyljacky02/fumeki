@@ -17,10 +17,18 @@ import (
 	"github.com/cyljacky02/fumeki/internal/mailsync"
 )
 
-type failingTokens struct{ targetedTokens }
+// failingTokens works until broken is set: the scope (which resolves the
+// Sent Items policy through Graph) is configured first, then tokens fail.
+type failingTokens struct {
+	targetedTokens
+	broken *atomic.Bool
+}
 
-func (failingTokens) Token(context.Context) (string, error) {
-	return "", errors.New("private token failure")
+func (f failingTokens) Token(ctx context.Context) (string, error) {
+	if f.broken.Load() {
+		return "", errors.New("private token failure")
+	}
+	return f.targetedTokens.Token(ctx)
 }
 
 // TARGETED (SB-02d): a Graph fault during an intake round, driven through the
@@ -42,7 +50,7 @@ func TestTARGETEDGraphFaultsLeaveDurableRoundState(t *testing.T) {
 		{name: "429 retry-after", status: 429, retryAfter: "120", state: "retry_wait", reason: "throttled", jobState: "retry_wait", transported: 1},
 		{name: "401", status: 401, state: "blocked", reason: "reauth_required", jobState: "needs_attention", transported: 1},
 		{name: "403", status: 403, state: "blocked", reason: "permission_denied", jobState: "needs_attention", transported: 1},
-		{name: "token failure", tokens: failingTokens{}, state: "blocked", reason: "reauth_required", jobState: "needs_attention", transported: 0},
+		{name: "token failure", tokens: failingTokens{broken: new(atomic.Bool)}, state: "blocked", reason: "reauth_required", jobState: "needs_attention", transported: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			directory := filepath.Join(t.TempDir(), "data")
@@ -53,6 +61,9 @@ func TestTARGETEDGraphFaultsLeaveDurableRoundState(t *testing.T) {
 			defer db.Close()
 			var calls atomic.Int64
 			transport := targetedTransport(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Path == "/v1.0/me/mailFolders/sentitems" { // Sent Items policy lookup (Q70)
+					return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"id":"sentitems"}`))}, nil
+				}
 				calls.Add(1)
 				if req.URL.Path != "/v1.0/me/mailFolders/inbox/messages/delta" {
 					t.Errorf("unexpected Graph endpoint %s", req.URL.Path)
@@ -70,6 +81,9 @@ func TestTARGETEDGraphFaultsLeaveDurableRoundState(t *testing.T) {
 			a := app.New(db, mailsync.NewGraph(tokens, transport), nil, decision.RunnerConfig{DataDir: directory}, "test")
 			api := openSession(t, a)
 			api.call("POST", "/scope", `{"folder_ids":["inbox"],"days":7}`, 201, nil)
+			if f, ok := tokens.(failingTokens); ok {
+				f.broken.Store(true)
+			}
 			workerCtx, stop := context.WithCancel(t.Context())
 			workers := make(chan error, 1)
 			go func() { workers <- a.Workers(workerCtx) }()

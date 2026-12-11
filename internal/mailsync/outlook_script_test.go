@@ -41,6 +41,7 @@ type mockCOMState struct {
 	StoreID        string           `json:"store_id"`
 	ConnectionMode int              `json:"connection_mode"`
 	Offline        bool             `json:"offline"`
+	SentFolder     string           `json:"sent_folder"`
 	Folders        []map[string]any `json:"folders"`
 	Items          []*mockCOMItem   `json:"items"`
 }
@@ -83,7 +84,7 @@ func TestTARGETEDRealCOMScriptAgainstMockObjectModel(t *testing.T) {
 	}
 	now := time.Now().UTC().Truncate(time.Second)
 	ts := func(d time.Duration) string { return now.Add(d).Format(time.RFC3339) }
-	state := &mockCOMState{StoreID: "00STORE", ConnectionMode: 300, Folders: []map[string]any{{"id": "00F1", "name": "Inbox"}}}
+	state := &mockCOMState{StoreID: "00STORE", ConnectionMode: 300, SentFolder: "00F2", Folders: []map[string]any{{"id": "00F1", "name": "Inbox"}, {"id": "00F2", "name": "Sent Items"}}}
 	for i := range 110 {
 		state.Items = append(state.Items, &mockCOMItem{ID: fmt.Sprintf("00I%03d", i), Folder: "00F1", Subject: fmt.Sprintf("Item %d", i), Sender: "s@example.invalid",
 			MessageID: fmt.Sprintf("<i%d@example.invalid>", i), ChangeKey: "k1", Received: ts(-time.Hour), Sent: ts(-time.Hour), Modified: ts(time.Duration(i-200) * time.Minute), Body: "body"})
@@ -144,7 +145,7 @@ func TestTARGETEDRealCOMScriptAgainstMockObjectModel(t *testing.T) {
 	seen := map[string]int{}
 	pages := 0
 	for {
-		page, err := o.syncPage(ctx, m, "00F1", cursor, windowStart)
+		page, err := o.syncPage(ctx, m, "00F1", EventReceived, cursor, windowStart)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -168,12 +169,25 @@ func TestTARGETEDRealCOMScriptAgainstMockObjectModel(t *testing.T) {
 	}
 	// The next round resumes after the committed watermark minus overlap.
 	next, _ := o.beginSync("00F1", cursor, windowStart, time.Minute)
-	page, err := o.syncPage(ctx, m, "00F1", next, windowStart)
+	page, err := o.syncPage(ctx, m, "00F1", EventReceived, next, windowStart)
 	if err != nil || len(page.Messages) != 2 || page.Final == "" {
 		t.Fatalf("incremental round = %d messages, final %q, %v", len(page.Messages), page.Final, err)
 	}
 
-	refs, _, err := o.enumerate(ctx, m, "00F1", windowStart, now.Add(time.Hour), "")
+	if sent, err := o.sentFolderID(ctx, m); err != nil || sent != "00F2" {
+		t.Fatalf("sent folder = %q, %v", sent, err)
+	}
+	// Sent Items: sent before the window but saved (received) inside it.
+	state.Items = append(state.Items, &mockCOMItem{ID: "00SENTOLD", Folder: "00F2", Subject: "old send", Sender: "s@example.invalid", ChangeKey: "k1",
+		Received: ts(-time.Hour), Sent: ts(-30 * 24 * time.Hour), Modified: ts(-time.Hour), Body: "x"})
+	sentRefs, _, err := o.enumerate(ctx, m, "00F2", EventSent, windowStart, now.Add(time.Hour), "")
+	if err != nil || len(sentRefs) != 0 {
+		t.Fatalf("Sent Items enumeration by sent time = %d refs, %v", len(sentRefs), err)
+	}
+	if received, _, err := o.enumerate(ctx, m, "00F2", EventReceived, windowStart, now.Add(time.Hour), ""); err != nil || len(received) != 1 {
+		t.Fatalf("control enumeration by received time = %d refs, %v", len(received), err)
+	}
+	refs, _, err := o.enumerate(ctx, m, "00F1", EventReceived, windowStart, now.Add(time.Hour), "")
 	if err != nil || len(refs) != 111 {
 		t.Fatalf("enumeration = %d refs, %v", len(refs), err)
 	}

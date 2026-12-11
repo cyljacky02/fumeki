@@ -35,7 +35,10 @@ type GraphItem struct {
 	HiddenFromDelta bool
 	// Forbidden makes direct reads of this item return 403.
 	Forbidden bool
-	version   int
+	// HiddenFromList makes the plain folder listing (reconciliation
+	// enumeration) miss the item, as an eventually consistent listing can.
+	HiddenFromList bool
+	version        int
 }
 
 type tombstone struct {
@@ -64,6 +67,8 @@ type FakeGraph struct {
 	version    int
 	epoch      int
 	PageSize   int
+	// SentFolder is the ID the well-known "sentitems" folder resolves to.
+	SentFolder string
 	Faults     []*Fault
 	Requests   []string
 	// BeforeRequest runs (unlocked) before each request is served.
@@ -71,7 +76,7 @@ type FakeGraph struct {
 }
 
 func NewFakeGraph() *FakeGraph {
-	return &FakeGraph{Tenant: "targeted-tenant", MailboxID: "targeted-mailbox", PageSize: 2, epoch: 1}
+	return &FakeGraph{Tenant: "targeted-tenant", MailboxID: "targeted-mailbox", PageSize: 2, epoch: 1, SentFolder: "sentitems"}
 }
 
 // Token and Mailbox implement mailsync.TokenSource and MailboxSource.
@@ -205,6 +210,8 @@ func (g *FakeGraph) RoundTrip(req *http.Request) (*http.Response, error) {
 	parts := strings.Split(req.URL.Path, "/")
 	q := req.URL.Query()
 	switch {
+	case len(parts) == 5 && parts[3] == "mailFolders" && parts[4] == "sentitems":
+		return reply(200, nil, map[string]any{"id": g.SentFolder}), nil
 	case len(parts) == 7 && parts[3] == "mailFolders" && parts[5] == "messages" && parts[6] == "delta":
 		return g.delta(parts[4], q), nil
 	case len(parts) == 6 && parts[3] == "mailFolders" && parts[5] == "messages":
@@ -326,7 +333,9 @@ func (g *FakeGraph) delta(folder string, q url.Values) *http.Response {
 // list serves the plain folder listing (Backfill and reconciliation),
 // independent of delta and of HiddenFromDelta.
 func (g *FakeGraph) list(folder string, q url.Values) *http.Response {
-	start, end := parseWindow(q.Get("$filter"))
+	filter := q.Get("$filter")
+	start, end := parseWindow(filter)
+	sentField := strings.HasPrefix(filter, "sentDateTime")
 	offset, _ := strconv.Atoi(q.Get("$skip"))
 	top, _ := strconv.Atoi(q.Get("$top"))
 	if top <= 0 {
@@ -334,8 +343,11 @@ func (g *FakeGraph) list(folder string, q url.Values) *http.Response {
 	}
 	var matched []*GraphItem
 	for _, it := range g.Items {
-		in := func(t time.Time) bool { return !t.IsZero() && !t.Before(start) && !t.After(end) }
-		if it.Folder == folder && (in(it.Received) || in(it.Sent)) {
+		event := it.Received
+		if sentField {
+			event = it.Sent
+		}
+		if it.Folder == folder && !it.HiddenFromList && !event.IsZero() && !event.Before(start) && !event.After(end) {
 			matched = append(matched, it)
 		}
 	}

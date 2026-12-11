@@ -71,11 +71,18 @@ func (o *OutlookCOM) beginSync(folder, checkpoint string, windowStart time.Time,
 	return comCursor{mod: c.mod.Add(-overlap), floor: c.mod}.String(), nil
 }
 
-func (o *OutlookCOM) syncPage(ctx context.Context, expected Mailbox, folder, cursor string, windowStart time.Time) (changePage, error) {
-	return o.scan(ctx, expected, folder, cursor, windowStart, time.Time{})
+func (o *OutlookCOM) syncPage(ctx context.Context, expected Mailbox, folder, eventField, cursor string, windowStart time.Time) (changePage, error) {
+	return o.scan(ctx, expected, folder, eventField, cursor, windowStart, time.Time{})
 }
 
-func (o *OutlookCOM) scan(ctx context.Context, expected Mailbox, folder, cursor string, start, end time.Time) (changePage, error) {
+func comEventField(eventField string) string {
+	if eventField == EventSent {
+		return EventSent
+	}
+	return EventReceived
+}
+
+func (o *OutlookCOM) scan(ctx context.Context, expected Mailbox, folder, eventField, cursor string, start, end time.Time) (changePage, error) {
 	if expected != outlookMailbox(o.storeID) {
 		return changePage{}, &Failure{Kind: FailureDenied}
 	}
@@ -86,7 +93,7 @@ func (o *OutlookCOM) scan(ctx context.Context, expected Mailbox, folder, cursor 
 	if err != nil {
 		return changePage{}, err
 	}
-	req := outlookRequest{Op: "sync", FolderID: folder, Start: start.UTC().Format(time.RFC3339Nano), AfterMod: c.mod.Format(time.RFC3339Nano), AfterID: c.id, Limit: 100}
+	req := outlookRequest{Op: "sync", FolderID: folder, EventField: comEventField(eventField), Start: start.UTC().Format(time.RFC3339Nano), AfterMod: c.mod.Format(time.RFC3339Nano), AfterID: c.id, Limit: 100}
 	if !end.IsZero() {
 		req.End = end.UTC().Format(time.RFC3339Nano)
 	}
@@ -158,14 +165,14 @@ func comMessage(m outlookRawMessage) (graphMessage, error) {
 
 // enumerate lists the folder's IDs in a window through the Table object keyed
 // on ReceivedTime/SentOn: independent of the modification-time scan.
-func (o *OutlookCOM) enumerate(ctx context.Context, expected Mailbox, folder string, start, end time.Time, next string) ([]sourceRef, string, error) {
+func (o *OutlookCOM) enumerate(ctx context.Context, expected Mailbox, folder, eventField string, start, end time.Time, next string) ([]sourceRef, string, error) {
 	if expected != outlookMailbox(o.storeID) {
 		return nil, "", &Failure{Kind: FailureDenied}
 	}
 	if !validGraphID(folder) || next != "" {
 		return nil, "", &Failure{Kind: FailureInvalid}
 	}
-	raw, err := o.call(ctx, outlookRequest{Op: "ids", FolderID: folder, Start: start.UTC().Format(time.RFC3339Nano), End: end.UTC().Format(time.RFC3339Nano)})
+	raw, err := o.call(ctx, outlookRequest{Op: "ids", FolderID: folder, EventField: comEventField(eventField), Start: start.UTC().Format(time.RFC3339Nano), End: end.UTC().Format(time.RFC3339Nano)})
 	if err != nil {
 		return nil, "", err
 	}
@@ -184,6 +191,33 @@ func (o *OutlookCOM) enumerate(ctx context.Context, expected Mailbox, folder str
 		out = append(out, sourceRef{ID: r.ID, Received: parseTime(r.ReceivedAt), Sent: parseTime(r.SentAt)})
 	}
 	return out, "", nil
+}
+
+// sentFolderID asks the pinned store for its default Sent Items folder.
+func (o *OutlookCOM) sentFolderID(ctx context.Context, expected Mailbox) (string, error) {
+	if expected != outlookMailbox(o.storeID) {
+		return "", &Failure{Kind: FailureDenied}
+	}
+	raw, err := o.call(ctx, outlookRequest{Op: "sentfolder"})
+	if err != nil {
+		return "", err
+	}
+	var resp struct {
+		OK        bool   `json:"ok"`
+		ErrorKind string `json:"error_kind"`
+		Detail    string `json:"detail"`
+		FolderID  string `json:"folder_id"`
+	}
+	if json.Unmarshal(raw, &resp) != nil {
+		return "", &Failure{Kind: FailureInvalid, Detail: "Classic Outlook returned a malformed folder"}
+	}
+	if !resp.OK {
+		return "", outlookFailure(resp.ErrorKind, resp.Detail)
+	}
+	if !validGraphID(resp.FolderID) {
+		return "", &Failure{Kind: FailureInvalid, Detail: "Classic Outlook returned an invalid folder ID"}
+	}
+	return resp.FolderID, nil
 }
 
 func (o *OutlookCOM) item(ctx context.Context, expected Mailbox, id string) (graphMessage, error) {

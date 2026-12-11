@@ -3,9 +3,11 @@ package app_test
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/cyljacky02/fumeki/internal/evidence"
 	"github.com/cyljacky02/fumeki/internal/mailsync"
 	"github.com/cyljacky02/fumeki/internal/mailsync/mailsynctest"
 )
@@ -138,5 +140,109 @@ func TestTARGETEDPartialGapCoverageIsNotCertified(t *testing.T) {
 	health := h.health()
 	if len(health.Sync.OpenGaps) != 0 || len(health.Sync.HistoricalGaps) != 1 {
 		t.Fatalf("health gaps: open %+v historical %+v", health.Sync.OpenGaps, health.Sync.HistoricalGaps)
+	}
+}
+
+// TARGETED (P02, stories 11/14/32): a reconciliation that compared sets
+// before a concurrent poll committed must not apply stale conclusions:
+// (a) it never removes a membership the poll re-observed after the
+// comparison; (b) it never overwrites item fields the poll committed after
+// the reconciliation fetched older metadata. Deterministic barriers, no sleeps.
+func TestTARGETEDReconcileDoesNotCommitStaleObservations(t *testing.T) {
+	h, g := graphHarness(t)
+	now := h.clock.Now()
+	x := g.Add(graphMail("X", "inbox", now.Add(-time.Hour)))
+	h.setScope(7, "inbox")
+	if _, err := h.runRound(h.tick().Poll.ID); err != nil {
+		t.Fatal(err)
+	}
+	// M1 and M2 are missing locally (delta never reported them), so the
+	// reconciliation fetches them one by one after its comparison.
+	m1 := g.Add(&mailsynctest.GraphItem{ID: "M1", Folder: "inbox", Subject: "old subject", Sender: requester, MessageID: "<m1@example.invalid>", Received: now, Sent: now, Body: "m1", HiddenFromDelta: true})
+	g.Add(&mailsynctest.GraphItem{ID: "M2", Folder: "inbox", Subject: "m2", Sender: requester, MessageID: "<m2@example.invalid>", Received: now, Sent: now, Body: "m2", HiddenFromDelta: true})
+	x.HiddenFromList = true // the listing misses X: X looks removed
+	h.clock.Advance(time.Minute)
+	rec := h.tick().Reconcile
+	release, paused := make(chan struct{}), make(chan struct{})
+	g.BeforeRequest = func(path string) {
+		if path == "/v1.0/me/messages/M2" {
+			g.BeforeRequest = nil
+			close(paused)
+			<-release
+		}
+	}
+	done := make(chan error, 1)
+	go func() { _, err := h.runRound(rec.ID); done <- err }()
+	<-paused // compared, fetched M1 ("old subject"), not yet committed
+	// A poll now observes X again and a newer M1.
+	x.HiddenFromList = false
+	m1.HiddenFromDelta, m1.Subject = false, "new subject"
+	g.Touch("X")
+	g.Touch("M1")
+	h.clock.Advance(time.Minute)
+	h.clock.Advance(5 * time.Minute)
+	poll := h.tick().Poll
+	if r, err := h.runRound(poll.ID); err != nil || r.State != "complete" {
+		t.Fatalf("concurrent poll = %+v, %v", r, err)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	var removed string
+	if err := h.db.Read.QueryRow(`SELECT f.removed_at FROM mail_folder_memberships f JOIN mailbox_items m ON m.id=f.item_id WHERE m.immutable_id='X'`).Scan(&removed); err != nil || removed != "" {
+		t.Fatalf("stale reconciliation removed a re-observed membership (removed_at=%q, %v)", removed, err)
+	}
+	var subject string
+	if err := h.db.Read.QueryRow(`SELECT subject FROM mailbox_items WHERE immutable_id='M1'`).Scan(&subject); err != nil || subject != "new subject" {
+		t.Fatalf("stale reconciliation overwrote newer item state: %q, %v", subject, err)
+	}
+}
+
+// TARGETED (P05, stories 15/18, Q70): Inbox and custom folders use
+// received time, Sent Items uses sent time, everywhere: candidates, body
+// fetch, reconciliation enumeration and window state. Messages whose two
+// timestamps fall on opposite sides of the cutoff prove the rule.
+func TestTARGETEDFolderSpecificObservationBoundary(t *testing.T) {
+	h, g := graphHarness(t)
+	now := h.clock.Now()
+	in, out := now.Add(-24*time.Hour), now.Add(-10*24*time.Hour)
+	mk := func(id, folder string, received, sent time.Time) {
+		g.Add(&mailsynctest.GraphItem{ID: id, Folder: folder, Subject: id, Sender: requester, MessageID: "<" + id + "@example.invalid>", Received: received, Sent: sent, Body: "body " + id})
+	}
+	mk("InboxRecvIn", "inbox", in, out)     // inside: received counts
+	mk("SentSentIn", "sentitems", in, in)   // inside (received >= sent always holds)
+	mk("SentSentOut", "sentitems", in, out) // outside although received is inside
+	h.setScope(7, "inbox", "sentitems")
+	var scope mailsync.Scope
+	h.api.call("GET", "/scope", "", 200, &scope)
+	if scope.EventFields["sentitems"] != "sent" || scope.EventFields["inbox"] != "received" {
+		t.Fatalf("folder policy = %+v", scope.EventFields)
+	}
+	h.startWorkers()
+	h.waitRound(h.tick().Poll.ID, "complete")
+	h.evidenceReady("InboxRecvIn")
+	h.evidenceReady("SentSentIn")
+	var detail evidence.Detail
+	h.api.call("GET", "/mail/"+h.itemID("SentSentOut"), "", 200, &detail)
+	if detail.Item.Candidate || detail.Item.Reason != "outside_window" {
+		t.Fatalf("Sent Items message sent before the window = %+v", detail.Item)
+	}
+	h.api.call("POST", "/mail/"+h.itemID("SentSentOut")+"/body", `{}`, 409, nil)
+	if n := g.Count("/sentitems/messages/SentSentOut"); n != 0 {
+		t.Fatalf("an out-of-boundary body was requested %d times", n)
+	}
+	// Reconciliation enumerates Sent Items by sent time; the out-of-window
+	// item is neither missing nor removed.
+	h.clock.Advance(time.Minute)
+	if r := h.waitRound(h.tick().Reconcile.ID, "complete"); r.Matched != 2 || r.Removed != 0 || r.Missing != 0 {
+		t.Fatalf("reconciliation = %+v", r)
+	}
+	if !strings.Contains(strings.Join(g.Requests, "\n"), "/sentitems/messages?%24filter=sentDateTime+ge") {
+		t.Fatal("Sent Items enumeration did not filter on sentDateTime")
+	}
+	var state string
+	if err := h.db.Read.QueryRow(`SELECT window_state FROM mail_folder_memberships WHERE item_id=?`, h.itemID("SentSentOut")).Scan(&state); err != nil || state != "outside_window" {
+		t.Fatalf("window state = %q, %v", state, err)
 	}
 }

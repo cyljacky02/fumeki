@@ -42,6 +42,9 @@ func TestTARGETEDScopeChangeDuringAnalysisDoesNotStallIntake(t *testing.T) {
 	defer db.Close()
 	at := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
 	graph := mailsync.NewGraph(stallTokens{}, stallTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/v1.0/me/mailFolders/sentitems" {
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"id":"sentitems"}`))}, nil
+		}
 		raw := fmt.Sprintf(`{"value":[{"id":"Origin","changeKey":"v1","subject":"Settle order","from":{"emailAddress":{"address":"requester@example.invalid"}},"internetMessageId":"<origin@example.invalid>","receivedDateTime":%q,"sentDateTime":%q}],"@odata.deltaLink":"https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=t1"}`, at, at)
 		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(raw))}, nil
 	}))

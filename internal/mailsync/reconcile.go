@@ -19,7 +19,7 @@ const maxReconcileFetches = 200
 func (s *Service) reconcilePage(ctx context.Context, r *roundRun, pc pageContext) error {
 	p := pc.progress
 	if p.state != "enumerated" {
-		refs, next, err := pc.src.enumerate(ctx, pc.mailbox, p.folder, r.WindowStart, r.WindowEnd, p.next)
+		refs, next, err := pc.src.enumerate(ctx, pc.mailbox, p.folder, pc.scope.field(p.folder), r.WindowStart, r.WindowEnd, p.next)
 		if err != nil {
 			return s.folderFailure(ctx, r, p.folder, err)
 		}
@@ -41,22 +41,24 @@ func (s *Service) reconcilePage(ctx context.Context, r *roundRun, pc pageContext
 	if err != nil {
 		return err
 	}
-	local, err := s.activeInWindow(ctx, pc.mailbox, p.folder, r.WindowStart, r.WindowEnd, r.CutoffAt)
+	local, err := s.activeInWindow(ctx, pc.mailbox, p.folder, pc.scope.field(p.folder), r.WindowStart, r.WindowEnd, r.CutoffAt)
 	if err != nil {
 		return err
 	}
-	var missing, extra []string
+	var missing []string
+	var extra []removal
 	matched := 0
 	for id := range seen {
-		if local[id] {
+		if _, ok := local[id]; ok {
 			matched++
 		} else {
 			missing = append(missing, id)
 		}
 	}
-	for id := range local {
+	for id, version := range local {
 		if !seen[id] {
-			extra = append(extra, id)
+			// Removed only if the membership is unchanged at commit (P02).
+			extra = append(extra, removal{sourceID: id, version: version})
 		}
 	}
 	slices.Sort(missing)
@@ -65,6 +67,7 @@ func (s *Service) reconcilePage(ctx context.Context, r *roundRun, pc pageContext
 		unresolved = len(missing) - maxReconcileFetches
 	}
 	fetched := make(map[string][]graphMessage)
+	observedAt := s.Now()
 	for _, id := range missing[:min(len(missing), maxReconcileFetches)] {
 		msg, err := pc.src.item(ctx, pc.mailbox, id)
 		var failure *Failure
@@ -98,7 +101,7 @@ func (s *Service) reconcilePage(ctx context.Context, r *roundRun, pc pageContext
 	return s.db.Write(ctx, func(tx *sql.Tx) error {
 		added, updated := 0, 0
 		for folder, msgs := range fetched {
-			a, u, err := s.commitObserved(ctx, tx, r, pc, folder, msgs, rebind)
+			a, u, err := s.commitObserved(ctx, tx, r, pc, folder, msgs, rebind, observedAt)
 			if err != nil {
 				return err
 			}
@@ -126,15 +129,30 @@ func (s *Service) reconcilePage(ctx context.Context, r *roundRun, pc pageContext
 	})
 }
 
-// activeInWindow lists source IDs with an active membership in folder whose
-// event time falls in [start,end] and that were last seen no later than
-// cutoff (an item observed after the cutoff demonstrably still exists).
-func (s *Service) activeInWindow(ctx context.Context, mailbox Mailbox, folder string, start, end, cutoff time.Time) (map[string]bool, error) {
-	ws, we := timestamp(start), timestamp(end)
-	return s.stringSet(ctx, `SELECT m.immutable_id FROM mail_folder_memberships f JOIN mailbox_items m ON m.id=f.item_id
-		WHERE f.folder_id=? AND f.removed_at='' AND m.tenant_id=? AND m.mailbox_id=? AND f.last_seen_at<=?
-		AND ((m.received_at>=? AND m.received_at<=?) OR (m.sent_at>=? AND m.sent_at<=?))`,
-		folder, mailbox.TenantID, mailbox.ID, timestamp(cutoff), ws, we, ws, we)
+// activeInWindow maps source IDs with an active membership in folder whose
+// folder event time falls in [start,end] and that were last seen no later
+// than cutoff, to their membership version ("last_seen_at|last_round_id").
+func (s *Service) activeInWindow(ctx context.Context, mailbox Mailbox, folder, field string, start, end, cutoff time.Time) (map[string]string, error) {
+	column := "m.received_at"
+	if field == EventSent {
+		column = "m.sent_at"
+	}
+	rows, err := s.db.Read.QueryContext(ctx, `SELECT m.immutable_id,f.last_seen_at||'|'||f.last_round_id FROM mail_folder_memberships f JOIN mailbox_items m ON m.id=f.item_id
+		WHERE f.folder_id=? AND f.removed_at='' AND m.tenant_id=? AND m.mailbox_id=? AND f.last_seen_at<=? AND `+column+`>=? AND `+column+`<=?`,
+		folder, mailbox.TenantID, mailbox.ID, timestamp(cutoff), timestamp(start), timestamp(end))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]string)
+	for rows.Next() {
+		var id, version string
+		if err := rows.Scan(&id, &version); err != nil {
+			return nil, err
+		}
+		out[id] = version
+	}
+	return out, rows.Err()
 }
 
 func (s *Service) stringSet(ctx context.Context, query string, args ...any) (map[string]bool, error) {

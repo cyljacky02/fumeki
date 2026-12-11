@@ -34,6 +34,9 @@ func (g *graphFixture) Mailbox(context.Context) (mailsync.Mailbox, error) {
 func (g *graphFixture) Token(context.Context) (string, error) { return "synthetic", nil }
 
 func (g *graphFixture) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Path == "/v1.0/me/mailFolders/sentitems" {
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"id":"sentitems"}`))}, nil
+	}
 	selected := r.URL.Query().Get("$select")
 	parts := strings.Split(r.URL.Path, "/")
 	if len(parts) < 6 || parts[5] != "messages" {

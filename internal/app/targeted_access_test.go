@@ -33,6 +33,9 @@ func newCannedMail(ids ...string) *cannedMail {
 
 func (c *cannedMail) transport(t *testing.T) http.RoundTripper {
 	return targetedTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/v1.0/me/mailFolders/sentitems" { // Sent Items policy lookup (Q70)
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"id":"sentitems"}`))}, nil
+		}
 		const page = "/v1.0/me/mailFolders/inbox/messages"
 		ok := func(raw string) (*http.Response, error) {
 			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(raw))}, nil

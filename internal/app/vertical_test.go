@@ -29,6 +29,9 @@ func TestScopedMailCaseRestart(t *testing.T) {
 		if req.Header.Get("Prefer") != `IdType="ImmutableId"` || req.Method != http.MethodGet || req.URL.Host != "graph.microsoft.com" {
 			t.Errorf("unexpected Graph egress %s to %s", req.Method, req.URL.Host)
 		}
+		if req.URL.Path == "/v1.0/me/mailFolders/sentitems" { // Sent Items policy lookup (Q70)
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"id":"sentitems"}`))}, nil
+		}
 		var raw string
 		switch req.URL.Path {
 		case "/v1.0/me/mailFolders/inbox/messages/delta", "/v1.0/me/mailFolders/inbox/messages": // delta, or the reconciliation listing

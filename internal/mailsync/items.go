@@ -128,14 +128,24 @@ func projectCandidate(item *Item, scope Scope, now time.Time) {
 		item.Reason = "outside_folders"
 		return
 	}
-	if item.Reason == "draft" || item.Reason == "missing_event_time" || item.Reason == "missing_change_key" {
+	if item.Reason == "draft" || item.Reason == "missing_change_key" {
 		return
 	}
-	if !scope.within(item.SentAt, now) && !scope.within(item.ReceivedAt, now) {
-		item.Reason = "outside_window"
-		return
+	// The item is inside the boundary through any selected folder holding
+	// it, judged by that folder's own event time (Q70).
+	reason := "missing_event_time"
+	for _, folder := range observedFolders(*item, scope) {
+		t := eventTime(scope.field(folder), item.ReceivedAt, item.SentAt)
+		if t.IsZero() {
+			continue
+		}
+		if scope.within(t, now) {
+			item.Candidate, item.Reason = true, ""
+			return
+		}
+		reason = "outside_window"
 	}
-	item.Candidate, item.Reason = true, ""
+	item.Reason = reason
 }
 
 // within reports whether t falls inside the Observation Boundary's time

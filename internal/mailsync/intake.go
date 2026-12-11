@@ -370,6 +370,13 @@ func (s *Service) runRound(ctx context.Context, roundID string) (Round, error) {
 		return r, err
 	}
 	run := &roundRun{Round: r, cacheOK: true}
+	// A scope recorded before the per-folder policy existed resolves its
+	// Sent Items folder before any page is read (fails closed).
+	if scope, err := latestScope(ctx, s.db.Read); err == nil && scope.ID == r.ScopeID {
+		if err := s.ensureFolderPolicy(ctx, scope); err != nil {
+			return s.finish(ctx, roundID, s.settleFailure(ctx, roundID, err))
+		}
+	}
 	if err := s.checkCache(ctx, run); err != nil {
 		return s.finish(ctx, roundID, s.settleFailure(ctx, roundID, err))
 	}
@@ -513,11 +520,11 @@ func (s *Service) boundary(scope Scope) boundary {
 
 // commitObserved persists observed items, enqueues their downstream jobs and
 // counts added and updated items. It runs inside the page transaction.
-func (s *Service) commitObserved(ctx context.Context, tx *sql.Tx, r *roundRun, pc pageContext, folder string, messages []graphMessage, rebind map[string]string) (added, updated int, err error) {
-	now := s.Now()
+func (s *Service) commitObserved(ctx context.Context, tx *sql.Tx, r *roundRun, pc pageContext, folder string, messages []graphMessage, rebind map[string]*rebindTarget, observedAt time.Time) (added, updated int, err error) {
 	in := s.boundary(pc.scope)
+	field := pc.scope.field(folder)
 	for _, msg := range messages {
-		obs, err := persistItem(ctx, tx, pc.mailbox, r.ID, folder, msg, now, in, rebind[msg.ID])
+		obs, err := persistItem(ctx, tx, pc.mailbox, r.ID, folder, msg, observedAt, field, in, rebind[msg.ID])
 		if err != nil {
 			return 0, 0, err
 		}
@@ -540,10 +547,10 @@ func (s *Service) commitObserved(ctx context.Context, tx *sql.Tx, r *roundRun, p
 // touched; an item left with no active membership gets its Classification
 // Record when the round completes (so a move seen as remove-then-add inside
 // one round records nothing).
-func (s *Service) commitRemoved(ctx context.Context, tx *sql.Tx, r *roundRun, pc pageContext, folder string, ids []string) (int, error) {
+func (s *Service) commitRemoved(ctx context.Context, tx *sql.Tx, r *roundRun, pc pageContext, folder string, removals []removal) (int, error) {
 	var removed int
-	for _, id := range ids {
-		itemID, err := removeMembership(ctx, tx, pc.mailbox, r.ID, folder, id, s.Now())
+	for _, rm := range removals {
+		itemID, err := removeMembership(ctx, tx, pc.mailbox, r.ID, folder, rm, s.Now())
 		if err != nil {
 			return 0, err
 		}
@@ -593,10 +600,13 @@ func (s *Service) excludeOrphansTx(ctx context.Context, tx *sql.Tx, r *roundRun)
 // refreshWindowState marks memberships whose email aged out of the rolling
 // window as outside_window. Ageing out is never a removal and opens no gap.
 //
-// The event time is the later of received and sent time: Sent Items cannot
-// be told apart from other folders by opaque ID, and a sent item's received
-// time equals its sent time. Explicit Backfill ranges count as inside.
+// The event time is the folder's own field (received, or sent for Sent
+// Items, Q70). Explicit Backfill ranges count as inside.
 func (s *Service) refreshWindowState(ctx context.Context, tx *sql.Tx, scope Scope, folder string) error {
+	column := "received_at"
+	if scope.field(folder) == EventSent {
+		column = "sent_at"
+	}
 	inside := `t >= ?`
 	args := []any{timestamp(s.Now().AddDate(0, 0, -scope.Days))}
 	for _, r := range scope.Backfills {
@@ -605,13 +615,14 @@ func (s *Service) refreshWindowState(ctx context.Context, tx *sql.Tx, scope Scop
 	}
 	args = append(args, folder)
 	_, err := tx.ExecContext(ctx, `UPDATE mail_folder_memberships SET window_state=(SELECT CASE WHEN `+inside+` THEN 'in_window' ELSE 'outside_window' END
-		FROM (SELECT max(received_at,sent_at) AS t FROM mailbox_items WHERE id=item_id)) WHERE folder_id=?`, args...)
+		FROM (SELECT `+column+` AS t FROM mailbox_items WHERE id=item_id)) WHERE folder_id=?`, args...)
 	return err
 }
 
 func (s *Service) backfillPage(ctx context.Context, r *roundRun, pc pageContext) error {
 	p := pc.progress
-	messages, next, err := pc.src.messages(ctx, pc.mailbox, p.folder, r.WindowStart, r.WindowEnd, p.next)
+	observedAt := s.Now()
+	messages, next, err := pc.src.messages(ctx, pc.mailbox, p.folder, pc.scope.field(p.folder), r.WindowStart, r.WindowEnd, p.next)
 	if err != nil {
 		return s.folderFailure(ctx, r, p.folder, err)
 	}
@@ -620,7 +631,7 @@ func (s *Service) backfillPage(ctx context.Context, r *roundRun, pc pageContext)
 		return s.folderFailure(ctx, r, p.folder, err)
 	}
 	return s.db.Write(ctx, func(tx *sql.Tx) error {
-		added, updated, err := s.commitObserved(ctx, tx, r, pc, p.folder, messages, rebind)
+		added, updated, err := s.commitObserved(ctx, tx, r, pc, p.folder, messages, rebind, observedAt)
 		if err != nil {
 			return err
 		}

@@ -112,16 +112,23 @@ func escapeGraphID(id string) string {
 	return url.PathEscape(id)
 }
 
-func (g *Graph) messages(ctx context.Context, mailbox Mailbox, folder string, start, end time.Time, next string) ([]graphMessage, string, error) {
+// graphEventFilter filters a folder listing on the folder's event field
+// only (Q70): receivedDateTime, or sentDateTime for Sent Items.
+func graphEventFilter(eventField string, start, end time.Time) string {
+	field := "receivedDateTime"
+	if eventField == EventSent {
+		field = "sentDateTime"
+	}
+	return field + " ge " + start.UTC().Format(time.RFC3339Nano) + " and " + field + " le " + end.UTC().Format(time.RFC3339Nano)
+}
+
+func (g *Graph) messages(ctx context.Context, mailbox Mailbox, folder, eventField string, start, end time.Time, next string) ([]graphMessage, string, error) {
 	path := foldersPath + "/" + escapeGraphID(folder) + "/messages"
 	if err := checkContinuation(next, path); err != nil {
 		return nil, "", err
 	}
 	if next == "" {
-		w := func(field string) string {
-			return "(" + field + " ge " + start.UTC().Format(time.RFC3339Nano) + " and " + field + " le " + end.UTC().Format(time.RFC3339Nano) + ")"
-		}
-		next = graphURL(path, url.Values{"$select": {metadataFields}, "$top": {strconv.Itoa(50)}, "$filter": {w("receivedDateTime") + " or " + w("sentDateTime")}})
+		next = graphURL(path, url.Values{"$select": {metadataFields}, "$top": {strconv.Itoa(50)}, "$filter": {graphEventFilter(eventField, start, end)}})
 	}
 	var page collection[graphMessage]
 	if err := g.get(ctx, next, mailbox, &page); err != nil {

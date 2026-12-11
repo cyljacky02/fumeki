@@ -60,6 +60,8 @@ type FakeOutlook struct {
 	Offline        bool
 	// Unavailable makes every call fail like a closed or busy Outlook.
 	Unavailable bool
+	// SentFolder is the store's default Sent Items folder ID.
+	SentFolder string
 	// BeforeSync runs before each sync page is computed, with the page number.
 	BeforeSync func(f *FakeOutlook, page int)
 	Calls      map[string]int
@@ -148,6 +150,15 @@ type request struct {
 	AfterID         string `json:"after_id"`
 	Limit           int64  `json:"limit"`
 	AttachmentIndex int    `json:"attachment_index"`
+	EventField      string `json:"event_field"`
+}
+
+// event is the folder's boundary time: sent for Sent Items, else received.
+func (r request) event(it *Item) time.Time {
+	if r.EventField == "sent" {
+		return it.Sent
+	}
+	return it.Received
 }
 
 type message struct {
@@ -210,6 +221,11 @@ func (f *FakeOutlook) Exec(_ context.Context, raw []byte) ([]byte, error) {
 	switch req.Op {
 	case "status":
 		return json.Marshal(map[string]any{"ok": true, "store_id": f.StoreID, "store_name": "fake", "outlook_version": "16.0", "connection_mode": f.ConnectionMode, "offline": f.Offline})
+	case "sentfolder":
+		if f.SentFolder == "" {
+			return fail("not_found", "no Sent Items folder")
+		}
+		return json.Marshal(map[string]any{"ok": true, "folder_id": f.SentFolder})
 	case "folders":
 		return json.Marshal(map[string]any{"ok": true, "folders": f.Folders})
 	case "sync":
@@ -246,7 +262,7 @@ func (f *FakeOutlook) Exec(_ context.Context, raw []byte) ([]byte, error) {
 				break
 			}
 			nextMod, nextID = it.Modified, it.ID
-			if within(it.Received, start, end) || within(it.Sent, start, end) {
+			if within(req.event(it), start, end) {
 				msgs = append(msgs, toMessage(it))
 			}
 		}
@@ -256,7 +272,7 @@ func (f *FakeOutlook) Exec(_ context.Context, raw []byte) ([]byte, error) {
 		end, _ := time.Parse(time.RFC3339Nano, req.End)
 		refs := []map[string]string{}
 		for _, it := range f.Items {
-			if it.Folder == req.FolderID && (within(it.Received, start, end) || within(it.Sent, start, end)) {
+			if it.Folder == req.FolderID && within(req.event(it), start, end) {
 				refs = append(refs, map[string]string{"id": it.ID, "received_at": utc(it.Received), "sent_at": utc(it.Sent)})
 			}
 		}

@@ -71,7 +71,10 @@ type deltaCollection struct {
 	Delta  string          `json:"@odata.deltaLink"`
 }
 
-func (g *Graph) syncPage(ctx context.Context, mailbox Mailbox, folder, cursor string, _ time.Time) (changePage, error) {
+// syncPage follows the delta cursor. Graph delta filters only on
+// receivedDateTime, so a Sent Items baseline is bounded by received time and
+// the boundary decision is made on sent time when the item is persisted.
+func (g *Graph) syncPage(ctx context.Context, mailbox Mailbox, folder, _ string, cursor string, _ time.Time) (changePage, error) {
 	path := deltaPath(folder)
 	if cursor == "" {
 		return changePage{}, &Failure{Kind: FailureInvalid}
@@ -114,16 +117,13 @@ type graphRef struct {
 
 // enumerate lists IDs through the plain folder listing, a path independent of
 // the delta cursor, so reconciliation is independent evidence.
-func (g *Graph) enumerate(ctx context.Context, mailbox Mailbox, folder string, start, end time.Time, next string) ([]sourceRef, string, error) {
+func (g *Graph) enumerate(ctx context.Context, mailbox Mailbox, folder, eventField string, start, end time.Time, next string) ([]sourceRef, string, error) {
 	path := foldersPath + "/" + escapeGraphID(folder) + "/messages"
 	if err := checkContinuation(next, path); err != nil {
 		return nil, "", err
 	}
 	if next == "" {
-		w := func(field string) string {
-			return "(" + field + " ge " + start.UTC().Format(time.RFC3339Nano) + " and " + field + " le " + end.UTC().Format(time.RFC3339Nano) + ")"
-		}
-		next = graphURL(path, url.Values{"$select": {"id,receivedDateTime,sentDateTime"}, "$top": {"200"}, "$filter": {w("receivedDateTime") + " or " + w("sentDateTime")}})
+		next = graphURL(path, url.Values{"$select": {"id,receivedDateTime,sentDateTime"}, "$top": {"200"}, "$filter": {graphEventFilter(eventField, start, end)}})
 	}
 	var page collection[graphRef]
 	if err := g.get(ctx, next, mailbox, &page); err != nil {
@@ -143,6 +143,20 @@ func (g *Graph) enumerate(ctx context.Context, mailbox Mailbox, folder string, s
 		out = append(out, sourceRef{ID: ref.ID, Received: parseTime(ref.Received), Sent: parseTime(ref.Sent)})
 	}
 	return out, page.Next, nil
+}
+
+// sentFolderID resolves the well-known Sent Items folder to its ID.
+func (g *Graph) sentFolderID(ctx context.Context, mailbox Mailbox) (string, error) {
+	var folder struct {
+		ID string `json:"id"`
+	}
+	if err := g.get(ctx, graphURL(foldersPath+"/sentitems", url.Values{"$select": {"id"}}), mailbox, &folder); err != nil {
+		return "", err
+	}
+	if !validGraphID(folder.ID) {
+		return "", &Failure{Kind: FailureInvalid}
+	}
+	return folder.ID, nil
 }
 
 // item reads one message's metadata by ID for targeted reconciliation fetches.

@@ -38,6 +38,9 @@ func (cannedTokens) Mailbox(context.Context) (mailsync.Mailbox, error) {
 func oneMessageGraph(t *testing.T) *mailsync.Graph {
 	at := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
 	return mailsync.NewGraph(cannedTokens{}, cannedTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/v1.0/me/mailFolders/sentitems" { // Sent Items policy lookup (Q70)
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"id":"sentitems"}`))}, nil
+		}
 		var raw string
 		switch req.URL.Path {
 		case "/v1.0/me/mailFolders/inbox/messages/delta":

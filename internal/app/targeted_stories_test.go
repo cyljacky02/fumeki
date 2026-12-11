@@ -28,6 +28,9 @@ type faultyInbox struct {
 
 func (f *faultyInbox) transport(t *testing.T) http.RoundTripper {
 	return targetedTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/v1.0/me/mailFolders/sentitems" { // Sent Items policy lookup (Q70)
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"id":"sentitems"}`))}, nil
+		}
 		const page = "/v1.0/me/mailFolders/inbox/messages"
 		if req.Method != http.MethodGet || req.URL.Host != "graph.microsoft.com" {
 			t.Errorf("unexpected Graph egress %s to %s", req.Method, req.URL.Host)

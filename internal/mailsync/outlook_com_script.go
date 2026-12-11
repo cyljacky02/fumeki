@@ -93,6 +93,13 @@ function InWindow([string]$s, [DateTime]$startUtc, [DateTime]$endUtc) {
   return ($t -ge $startUtc -and $t -le $endUtc)
 }
 
+# EventOf picks the folder's Observation Boundary time (Q70): SentOn for
+# Sent Items, ReceivedTime otherwise.
+function EventOf($req, [string]$recStr, [string]$sentStr) {
+  if ([string]$req.event_field -eq 'sent') { return $sentStr }
+  return $recStr
+}
+
 function HasAttachments($item) {
   try { return ([int]$item.Attachments.Count -gt 0) } catch { return $false }
 }
@@ -235,7 +242,7 @@ try {
         if ($cls -ne 43) { continue }
         $recStr = SafeUtc $m.ReceivedTime
         $sentStr = SafeUtc $m.SentOn
-        if (-not (InWindow $recStr $startUtc $endUtc) -and -not (InWindow $sentStr $startUtc $endUtc)) { continue }
+        if (-not (InWindow (EventOf $req $recStr $sentStr) $startUtc $endUtc)) { continue }
         [void]$msgs.Add((MessageJson $m $recStr $sentStr))
       }
       Emit ([pscustomobject]@{
@@ -266,7 +273,7 @@ try {
         if (-not $cls.StartsWith('IPM.Note', [StringComparison]::OrdinalIgnoreCase)) { continue }
         $recStr = SafeUtc $row.Item('ReceivedTime')
         $sentStr = SafeUtc $row.Item('SentOn')
-        if (-not (InWindow $recStr $startUtc $endUtc) -and -not (InWindow $sentStr $startUtc $endUtc)) { continue }
+        if (-not (InWindow (EventOf $req $recStr $sentStr) $startUtc $endUtc)) { continue }
         if ($refs.Count -ge 40000) { $overflow = $true; break }
         [void]$refs.Add([pscustomobject]@{ id = [string]$row.Item('EntryID'); received_at = $recStr; sent_at = $sentStr })
       }
@@ -275,6 +282,11 @@ try {
         break
       }
       Emit ([pscustomobject]@{ ok = $true; refs = @($refs) })
+    }
+    'sentfolder' {
+      $st = $ns.GetStoreFromID([string]$req.store_id)
+      $f = $st.GetDefaultFolder(5)
+      Emit ([pscustomobject]@{ ok = $true; folder_id = [string]$f.EntryID })
     }
     'item' {
       $m = $ns.GetItemFromID([string]$req.item_id, [string]$req.store_id)

@@ -23,6 +23,7 @@ func comHarness(t *testing.T) (*harness, *mailsynctest.FakeOutlook) {
 	clock := newClock()
 	fake := mailsynctest.NewFakeOutlook(comStore, clock.Now,
 		mailsynctest.Folder{ID: comInbox, Name: "Inbox"}, mailsynctest.Folder{ID: comSent, Name: "Sent Items"}, mailsynctest.Folder{ID: comOther, Name: "Archive"})
+	fake.SentFolder = comSent
 	h := newHarness(t, mailsync.NewOutlookCOMWithExec(comStore, fake.Exec), clock)
 	return h, fake
 }

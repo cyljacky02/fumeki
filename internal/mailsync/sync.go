@@ -51,7 +51,8 @@ func (s *Service) pollPage(ctx context.Context, r *roundRun, pc pageContext) err
 			return s.folderFailure(ctx, r, p.folder, err)
 		}
 	}
-	page, err := pc.src.syncPage(ctx, pc.mailbox, p.folder, cursor, r.WindowStart)
+	observedAt := s.Now()
+	page, err := pc.src.syncPage(ctx, pc.mailbox, p.folder, pc.scope.field(p.folder), cursor, r.WindowStart)
 	var failure *Failure
 	if errors.As(err, &failure) && failure.Kind == FailureResync {
 		return s.rebaseline(ctx, r, pc, cp)
@@ -66,12 +67,16 @@ func (s *Service) pollPage(ctx context.Context, r *roundRun, pc pageContext) err
 	// Graph reports removals as @removed tombstones. A COM watermark scan
 	// cannot see deletions, so the final page compares the folder's current
 	// ID set (Table enumeration) with active local memberships (story 9).
+	removals := make([]removal, 0, len(page.Removed))
+	for _, id := range page.Removed {
+		removals = append(removals, removal{sourceID: id}) // authoritative tombstone
+	}
 	if page.Final != "" && !pc.src.stableIDs() {
 		gone, err := s.vanished(ctx, r, pc)
 		if err != nil {
 			return s.folderFailure(ctx, r, p.folder, err)
 		}
-		page.Removed = append(page.Removed, gone...)
+		removals = append(removals, gone...)
 	}
 	err = s.db.Write(ctx, func(tx *sql.Tx) error {
 		current, err := readCheckpoint(ctx, tx, r.ScopeID, p.folder)
@@ -85,11 +90,11 @@ func (s *Service) pollPage(ctx context.Context, r *roundRun, pc pageContext) err
 		if current.generation != p.generation || scope.ID != r.ScopeID {
 			return errSuperseded
 		}
-		added, updated, err := s.commitObserved(ctx, tx, r, pc, p.folder, page.Messages, rebind)
+		added, updated, err := s.commitObserved(ctx, tx, r, pc, p.folder, page.Messages, rebind, observedAt)
 		if err != nil {
 			return err
 		}
-		removed, err := s.commitRemoved(ctx, tx, r, pc, p.folder, page.Removed)
+		removed, err := s.commitRemoved(ctx, tx, r, pc, p.folder, removals)
 		if err != nil {
 			return err
 		}
@@ -132,9 +137,16 @@ func (s *Service) pollPage(ctx context.Context, r *roundRun, pc pageContext) err
 
 // vanished lists source IDs that are active locally in the folder's window
 // but no longer present in the source folder.
-func (s *Service) vanished(ctx context.Context, r *roundRun, pc pageContext) ([]string, error) {
+func (s *Service) vanished(ctx context.Context, r *roundRun, pc pageContext) ([]removal, error) {
 	end := s.Now()
-	refs, _, err := pc.src.enumerate(ctx, pc.mailbox, pc.progress.folder, r.WindowStart, end, "")
+	field := pc.scope.field(pc.progress.folder)
+	// Snapshot local state before enumerating, so an item observed after
+	// the snapshot keeps its membership (the version check at commit).
+	local, err := s.activeInWindow(ctx, pc.mailbox, pc.progress.folder, field, r.WindowStart, end, r.CutoffAt)
+	if err != nil {
+		return nil, err
+	}
+	refs, _, err := pc.src.enumerate(ctx, pc.mailbox, pc.progress.folder, field, r.WindowStart, end, "")
 	if err != nil {
 		return nil, err
 	}
@@ -142,14 +154,10 @@ func (s *Service) vanished(ctx context.Context, r *roundRun, pc pageContext) ([]
 	for _, ref := range refs {
 		present[ref.ID] = true
 	}
-	local, err := s.activeInWindow(ctx, pc.mailbox, pc.progress.folder, r.WindowStart, end, r.CutoffAt)
-	if err != nil {
-		return nil, err
-	}
-	var gone []string
-	for id := range local {
+	var gone []removal
+	for id, version := range local {
 		if !present[id] {
-			gone = append(gone, id)
+			gone = append(gone, removal{sourceID: id, version: version})
 		}
 	}
 	return gone, nil

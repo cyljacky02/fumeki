@@ -55,11 +55,12 @@ func TestOutlookCOMAdapterEndToEndIntakeAndReplyHeaders(t *testing.T) {
 	fake := mailsynctest.NewFakeOutlook(storeID, time.Now, mailsynctest.Folder{ID: "00000000INBOX01", Name: "Inbox"}, mailsynctest.Folder{ID: "00000000SENT01", Name: "Sent Items"})
 	fake.Add(&mailsynctest.Item{ID: "00000000MSG001", Folder: "00000000INBOX01", ChangeKey: "ck-1", Subject: "Invoice mismatch", Sender: "customer@example.invalid",
 		MessageID: "<orig@example.invalid>", Received: now, Sent: now, Body: "<p>Please check invoice 99</p>", HTML: true})
-	fake.Add(&mailsynctest.Item{ID: "00000000DRAFT1", Folder: "00000000INBOX01", Subject: "Unsent draft", Sender: "alice@example.invalid", Draft: true, Sent: now})
+	fake.Add(&mailsynctest.Item{ID: "00000000DRAFT1", Folder: "00000000INBOX01", Subject: "Unsent draft", Sender: "alice@example.invalid", Draft: true, Sent: now, Received: now})
 	// Mirrors live spike: Sent Items has PR_TRANSPORT_MESSAGE_HEADERS
 	// carrying In-Reply-To even when direct MAPI In-Reply-To is empty.
 	fake.Add(&mailsynctest.Item{ID: "00000000REPLY1", Folder: "00000000SENT01", Subject: "Re: Invoice mismatch", Sender: "alice@example.invalid",
 		Sent: now.Add(10 * time.Minute), TransportHeaders: "Message-ID: <reply@example.invalid>\r\nIn-Reply-To: <orig@example.invalid>\r\n"})
+	fake.SentFolder = "00000000SENT01"
 	src := NewOutlookCOMWithExec(storeID, fake.Exec)
 
 	var capturedHeaders [][]Header
@@ -111,7 +112,7 @@ func TestOutlookCOMAdapterEndToEndIntakeAndReplyHeaders(t *testing.T) {
 	}
 
 	// Invalid pagination token fails closed.
-	if _, _, err := src.messages(ctx, outlookMailbox(storeID), "00000000INBOX01", now.Add(-time.Hour), now, "bad-token"); err == nil {
+	if _, _, err := src.messages(ctx, outlookMailbox(storeID), "00000000INBOX01", EventReceived, now.Add(-time.Hour), now, "bad-token"); err == nil {
 		t.Fatal("invalid continuation token accepted")
 	}
 }

@@ -128,7 +128,7 @@ func TestTARGETEDCOMWatermarkNeverRegresses(t *testing.T) {
 	}
 	fake := mailsynctest.NewFakeOutlook("S", time.Now, mailsynctest.Folder{ID: "00F"})
 	o = NewOutlookCOMWithExec("S", fake.Exec)
-	page, err := o.syncPage(t.Context(), outlookMailbox("S"), "00F", begin, time.Time{})
+	page, err := o.syncPage(t.Context(), outlookMailbox("S"), "00F", EventReceived, begin, time.Time{})
 	if err != nil {
 		t.Fatal(err)
 	}

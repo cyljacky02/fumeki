@@ -117,6 +117,7 @@ foreach ($f in $folders.Values) {
   $f | Add-Member -MemberType ScriptProperty -Name Items -Value { return ,[MockItems]::new((New-Object System.Collections.ArrayList(, $this.Raw.ToArray()))) }
 }
 $store = [pscustomobject]@{ StoreID = [string]$mock.store_id; DisplayName = 'mock store' }
+$store | Add-Member -MemberType ScriptMethod -Name GetDefaultFolder -Value { param($kind) if ($kind -eq 5 -and $folders.ContainsKey([string]$mock.sent_folder)) { return $folders[[string]$mock.sent_folder] }; throw 'could not find default folder' }.GetNewClosure()
 $store | Add-Member -MemberType ScriptMethod -Name GetRootFolder -Value { [pscustomobject]@{ Folders = @($folders.Values) } }.GetNewClosure()
 $ns = [pscustomobject]@{ ExchangeConnectionMode = [int]$mock.connection_mode; Offline = [bool]$mock.offline; Stores = @($store) }
 $ns | Add-Member -MemberType ScriptMethod -Name GetStoreFromID -Value { param($id) if ($id -ne $store.StoreID) { throw 'could not find store' }; return $store }.GetNewClosure()

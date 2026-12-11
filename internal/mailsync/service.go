@@ -37,8 +37,8 @@ type EnqueueIntakeFunc func(ctx context.Context, tx *sql.Tx, roundID string) err
 type MailSource interface {
 	mailbox(ctx context.Context) (Mailbox, error)
 	folders(ctx context.Context, mailbox Mailbox) ([]Folder, error)
-	// messages pages an explicit date range (Backfill).
-	messages(ctx context.Context, mailbox Mailbox, folder string, start, end time.Time, next string) ([]graphMessage, string, error)
+	// messages pages an explicit date range of the folder's event field (Backfill).
+	messages(ctx context.Context, mailbox Mailbox, folder, eventField string, start, end time.Time, next string) ([]graphMessage, string, error)
 	messageBody(ctx context.Context, mailbox Mailbox, folder, id string) (graphMessage, error)
 	// syncMode labels the incremental mechanism honestly (Graph delta or
 	// Classic Outlook watermark scan); stableIDs reports whether source IDs
@@ -48,11 +48,14 @@ type MailSource interface {
 	// beginSync turns a committed checkpoint cursor (empty for a Sync
 	// Baseline) into the first page cursor of a poll round.
 	beginSync(folder, checkpoint string, windowStart time.Time, overlap time.Duration) (string, error)
-	syncPage(ctx context.Context, mailbox Mailbox, folder, cursor string, windowStart time.Time) (changePage, error)
+	syncPage(ctx context.Context, mailbox Mailbox, folder, eventField, cursor string, windowStart time.Time) (changePage, error)
 	// enumerate lists observable IDs in a window through a path independent
 	// of syncPage, for Mail Reconciliation.
-	enumerate(ctx context.Context, mailbox Mailbox, folder string, start, end time.Time, next string) ([]sourceRef, string, error)
+	enumerate(ctx context.Context, mailbox Mailbox, folder, eventField string, start, end time.Time, next string) ([]sourceRef, string, error)
 	item(ctx context.Context, mailbox Mailbox, id string) (graphMessage, error)
+	// sentFolderID identifies the mailbox's Sent Items folder, whose
+	// Observation Boundary uses sent time (Q70).
+	sentFolderID(ctx context.Context, mailbox Mailbox) (string, error)
 	attachment(ctx context.Context, mailbox Mailbox, folder, itemID, attachmentID string, limit int64) ([]byte, error)
 }
 
@@ -109,7 +112,55 @@ type Scope struct {
 	// Backfills are explicit operator-requested date ranges that extend the
 	// Observation Boundary's time dimension for this scope version.
 	Backfills []Range `json:"backfills"`
-	mailbox   Mailbox
+	// EventFields is each folder's boundary time: "sent" for Sent Items,
+	// "received" otherwise (Q70). Recorded immutably per scope version.
+	EventFields map[string]string `json:"event_fields"`
+	mailbox     Mailbox
+}
+
+const (
+	EventReceived = "received"
+	EventSent     = "sent"
+)
+
+// field is the folder's event-time field; folders without a recorded
+// policy (a scope created before M2, until its first round) use received.
+func (scope Scope) field(folder string) string {
+	if scope.EventFields[folder] == EventSent {
+		return EventSent
+	}
+	return EventReceived
+}
+
+// insertFolderPolicyTx records the scope's per-folder event field once.
+func insertFolderPolicyTx(ctx context.Context, tx *sql.Tx, scope Scope, sentFolder string, at time.Time) error {
+	for _, folder := range scope.FolderIDs {
+		field := EventReceived
+		if folder == sentFolder {
+			field = EventSent
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO mail_scope_folder_policy(scope_id,folder_id,event_field,recorded_at) VALUES(?,?,?,?) ON CONFLICT DO NOTHING`, scope.ID, folder, field, timestamp(at)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ensureFolderPolicy resolves the Sent Items folder for a scope recorded
+// before the policy existed. It fails closed when the source cannot tell.
+func (s *Service) ensureFolderPolicy(ctx context.Context, scope Scope) error {
+	if len(scope.EventFields) == len(scope.FolderIDs) {
+		return nil
+	}
+	src, err := s.activeSource()
+	if err != nil {
+		return err
+	}
+	sent, err := src.sentFolderID(ctx, scope.mailbox)
+	if err != nil {
+		return err
+	}
+	return s.db.Write(ctx, func(tx *sql.Tx) error { return insertFolderPolicyTx(ctx, tx, scope, sent, s.Now()) })
 }
 
 type Range struct {
@@ -215,6 +266,10 @@ func (s *Service) SetScope(ctx context.Context, actor access.Actor, in ScopeInpu
 	if err != nil {
 		return Scope{}, err
 	}
+	sentFolder, err := src.sentFolderID(ctx, m)
+	if err != nil {
+		return Scope{}, err
+	}
 	result := Scope{ScopeInput: ScopeInput{FolderIDs: ids, Days: in.Days}, ID: opaqueID(), RecordedAt: s.Now(), mailbox: m}
 	encoded, err := json.Marshal(ids)
 	if err != nil {
@@ -229,6 +284,16 @@ func (s *Service) SetScope(ctx context.Context, actor access.Actor, in ScopeInpu
 		_, err := tx.ExecContext(ctx, `INSERT INTO mail_scope_versions(id,tenant_id,mailbox_id,folder_ids,days,recorded_at) VALUES(?,?,?,?,?,?)`, result.ID, m.TenantID, m.ID, string(encoded), in.Days, timestamp(result.RecordedAt))
 		if err != nil {
 			return err
+		}
+		if err := insertFolderPolicyTx(ctx, tx, result, sentFolder, result.RecordedAt); err != nil {
+			return err
+		}
+		result.EventFields = make(map[string]string)
+		for _, id := range ids {
+			result.EventFields[id] = result.field(id)
+			if id == sentFolder {
+				result.EventFields[id] = EventSent
+			}
 		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO mail_intake_events(round_id,state,reason,recorded_at)
 			SELECT r.id,'superseded','scope_changed',? FROM mail_intake_rounds r WHERE r.scope_id<>? AND
@@ -254,10 +319,11 @@ type rowQuerier interface {
 
 func latestScope(ctx context.Context, q rowQuerier) (Scope, error) {
 	var scope Scope
-	var ids, recorded, backfills string
+	var ids, recorded, backfills, fields string
 	err := q.QueryRowContext(ctx, `SELECT s.id,s.tenant_id,s.mailbox_id,s.folder_ids,s.days,s.recorded_at,
-		(SELECT json_group_array(json_array(r.window_start,r.window_end)) FROM mail_intake_rounds r WHERE r.scope_id=s.id AND r.kind='backfill')
-		FROM mail_scope_versions s ORDER BY s.seq DESC LIMIT 1`).Scan(&scope.ID, &scope.mailbox.TenantID, &scope.mailbox.ID, &ids, &scope.Days, &recorded, &backfills)
+		(SELECT json_group_array(json_array(r.window_start,r.window_end)) FROM mail_intake_rounds r WHERE r.scope_id=s.id AND r.kind='backfill'),
+		(SELECT json_group_object(p.folder_id,p.event_field) FROM mail_scope_folder_policy p WHERE p.scope_id=s.id)
+		FROM mail_scope_versions s ORDER BY s.seq DESC LIMIT 1`).Scan(&scope.ID, &scope.mailbox.TenantID, &scope.mailbox.ID, &ids, &scope.Days, &recorded, &backfills, &fields)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Scope{}, ErrNoScope
 	}
@@ -270,6 +336,9 @@ func latestScope(ctx context.Context, q rowQuerier) (Scope, error) {
 	}
 	var ranges [][2]string
 	if err := json.Unmarshal([]byte(backfills), &ranges); err != nil {
+		return Scope{}, err
+	}
+	if err := json.Unmarshal([]byte(fields), &scope.EventFields); err != nil {
 		return Scope{}, err
 	}
 	scope.Backfills = make([]Range, 0, len(ranges))

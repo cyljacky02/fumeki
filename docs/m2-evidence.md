@@ -12,7 +12,7 @@ Status as of 2026-12-11, branch `cyljacky02/m2-reliable-mail-per-folder-delta-ch
 | A02 Sync Baseline, recurring delta / watermark poll, Backfill, ID-set reconciliation | TARGETED | PASS (local macOS, `go test -race ./...`) | `TestTARGETEDCOMRecurringSyncMoveAndReconcile`, `TestTARGETEDCOMBackfillAgeingCacheAndUnavailability`, `TestTARGETEDGraphDeltaAtomicityMoveAndReconcile` |
 | A03 replay, dedup, atomic checkpoints, edge cases | TARGETED | PASS (local) | see A03 table |
 | A05 failures, backoff, rebaseline, independent processing | TARGETED | PASS (local) | see A05 table |
-| Cross-platform CI (Windows, Linux `-race`, macOS `-race`, container smoke, UI) | TARGETED | PENDING | needs a PR CI run on this branch |
+| Cross-platform CI (Windows, Linux `-race`, macOS `-race`, container smoke, UI) | TARGETED | PASS | PR #23 run [48767792241](https://github.com/cyljacky02/fumeki/actions/runs/48767792241) at `7ff6ceb`: all 5 jobs pass; Windows runs the real COM script under `powershell.exe` 5.1 |
 | A02/A03/A05 on real mailbox mail | LIVE (Local Classic Outlook) | **PENDING**: operator Windows host | spike and checklist below |
 | A02/A03/A05 on real mailbox mail | LIVE (Graph Delta) | **BLOCKED** | tenant Admin Consent for `Mail.Read` (2026-12-11) |
 

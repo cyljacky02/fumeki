@@ -209,11 +209,12 @@ func (s *Service) createRoundTx(ctx context.Context, tx *sql.Tx, req RoundReques
 		active += ` AND r.window_start=? AND r.window_end=?`
 		args = append(args, timestamp(start), timestamp(end))
 	}
-	if req.Kind == RoundReconcile && len(req.FolderIDs) > 0 {
-		active += ` AND r.trigger=?`
-		args = append(args, req.Trigger)
+	var existing Round
+	if req.Kind == RoundReconcile {
+		existing, err = s.matchingReconcileTx(ctx, tx, scope, req, start, end, active+roundGroup+` ORDER BY r.seq DESC`, args)
+	} else {
+		existing, err = scanRound(tx.QueryRowContext(ctx, active+roundGroup+` ORDER BY r.seq DESC LIMIT 1`, args...))
 	}
-	existing, err := scanRound(tx.QueryRowContext(ctx, active+roundGroup+` ORDER BY r.seq DESC LIMIT 1`, args...))
 	if err == nil {
 		// A targeted reconciliation joins the active one for its trigger.
 		for _, folder := range req.FolderIDs {
@@ -300,6 +301,55 @@ func (s *Service) createRoundTx(ctx context.Context, tx *sql.Tx, req RoundReques
 		}
 	}
 	return result, nil
+}
+
+// matchingReconcileTx finds an active reconciliation that already does what
+// req asks (P08): the same explicit date range, or, for a rolling-window
+// request, a round over the current rolling window. A targeted request
+// (one folder after a 410, a reconnect) joins only a round with the same
+// trigger; a full request needs a round over every selected folder.
+func (s *Service) matchingReconcileTx(ctx context.Context, tx *sql.Tx, scope Scope, req RoundRequest, start, end time.Time, query string, args []any) (Round, error) {
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return Round{}, err
+	}
+	var candidates []Round
+	for rows.Next() {
+		r, err := scanRound(rows)
+		if err != nil {
+			rows.Close()
+			return Round{}, err
+		}
+		candidates = append(candidates, r)
+	}
+	if err := rows.Close(); err != nil {
+		return Round{}, err
+	}
+	rolling := req.Start.IsZero() && req.End.IsZero()
+	span := time.Duration(scope.Days) * 24 * time.Hour
+	for _, r := range candidates {
+		sameWindow := r.WindowStart.Equal(start) && r.WindowEnd.Equal(end)
+		if rolling {
+			sameWindow = r.WindowEnd.Sub(r.WindowStart) == span && end.Sub(r.WindowEnd) <= 15*time.Minute
+		}
+		if !sameWindow {
+			continue
+		}
+		if len(req.FolderIDs) > 0 {
+			if r.Trigger == req.Trigger {
+				return r, nil
+			}
+			continue
+		}
+		var folders int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM mail_folder_progress WHERE round_id=?`, r.ID).Scan(&folders); err != nil {
+			return Round{}, err
+		}
+		if folders >= len(scope.FolderIDs) {
+			return r, nil
+		}
+	}
+	return Round{}, ErrNotFound
 }
 
 // Intake is the synchronous entry point: it queues a poll round and runs it.

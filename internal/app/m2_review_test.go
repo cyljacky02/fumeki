@@ -246,3 +246,34 @@ func TestTARGETEDFolderSpecificObservationBoundary(t *testing.T) {
 		t.Fatalf("window state = %q, %v", state, err)
 	}
 }
+
+// TARGETED (P08, story 30): a manual reconciliation for a different date
+// range is queued as its own round; identical requests deduplicate.
+func TestTARGETEDReconcileDedupRespectsRange(t *testing.T) {
+	h, g := graphHarness(t)
+	now := h.clock.Now()
+	g.Add(graphMail("A", "inbox", now.Add(-time.Hour)))
+	h.setScope(7, "inbox")
+	body := func(from, to time.Duration) string {
+		return fmt.Sprintf(`{"start":%q,"end":%q}`, now.Add(-from).Format(time.RFC3339), now.Add(-to).Format(time.RFC3339))
+	}
+	var narrow, same, disjoint, rolling, rollingAgain mailsync.Round
+	h.api.call("POST", "/mail/reconcile", body(72*time.Hour, 48*time.Hour), 202, &narrow)
+	h.api.call("POST", "/mail/reconcile", body(72*time.Hour, 48*time.Hour), 202, &same)
+	h.api.call("POST", "/mail/reconcile", body(144*time.Hour, 120*time.Hour), 202, &disjoint)
+	h.api.call("POST", "/mail/reconcile", `{}`, 202, &rolling)
+	h.clock.Advance(time.Minute)
+	h.api.call("POST", "/mail/reconcile", `{}`, 202, &rollingAgain)
+	if same.ID != narrow.ID {
+		t.Fatal("identical reconciliation requests were not deduplicated")
+	}
+	if disjoint.ID == narrow.ID || rolling.ID == narrow.ID || rolling.ID == disjoint.ID {
+		t.Fatalf("a different range reused another round: narrow %s disjoint %s rolling %s", narrow.ID, disjoint.ID, rolling.ID)
+	}
+	if rollingAgain.ID != rolling.ID {
+		t.Fatal("repeated rolling-window reconciliation was not deduplicated")
+	}
+	if !disjoint.WindowStart.Equal(now.Add(-144*time.Hour).Truncate(time.Second)) {
+		t.Fatalf("disjoint window = %v", disjoint.WindowStart)
+	}
+}

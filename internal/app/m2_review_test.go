@@ -277,3 +277,40 @@ func TestTARGETEDReconcileDedupRespectsRange(t *testing.T) {
 		t.Fatalf("disjoint window = %v", disjoint.WindowStart)
 	}
 }
+
+// TARGETED (P09, story 37): after a 401 the scheduler pauses automatic polls
+// (no loop); re-authentication (setup -reauth needs the instance lock, so
+// it always happens across a restart) resumes from the saved checkpoint on
+// the first tick, with no manual Sync and no rebaseline.
+func TestTARGETEDReauthResumesFromCheckpointAfterRestart(t *testing.T) {
+	h, g := graphHarness(t)
+	g.Add(graphMail("A", "inbox", h.clock.Now().Add(-time.Hour)))
+	h.setScope(7, "inbox")
+	if _, err := h.runRound(h.tick().Poll.ID); err != nil {
+		t.Fatal(err)
+	}
+	cursor, generation, _ := h.checkpoint("inbox")
+	g.Faults = []*mailsynctest.Fault{{Match: "/messages/delta", Status: 401, Times: 1}}
+	h.clock.Advance(5 * time.Minute)
+	if _, err := h.runRound(h.tick().Poll.ID); err == nil {
+		t.Fatal("401 did not block")
+	}
+	h.clock.Advance(10 * time.Minute)
+	if tick := h.tick(); tick.Paused != "reauth_required" || tick.Poll != nil {
+		t.Fatalf("tick after 401 = %+v", tick)
+	}
+	// The operator re-authenticates (restart with refreshed credentials).
+	h.restart()
+	h.clock.Advance(time.Second)
+	g.Add(graphMail("B", "inbox", h.clock.Now()))
+	tick := h.tick()
+	if tick.Poll == nil || tick.Poll.Kind != mailsync.RoundPoll {
+		t.Fatalf("first tick after re-authentication = %+v", tick)
+	}
+	if r, err := h.runRound(tick.Poll.ID); err != nil || r.Added != 1 {
+		t.Fatalf("resumed poll = %+v, %v", r, err)
+	}
+	if c, gen, _ := h.checkpoint("inbox"); gen != generation || c == cursor {
+		t.Fatalf("resume did not continue from the checkpoint (gen %d->%d)", generation, gen)
+	}
+}

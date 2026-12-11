@@ -231,15 +231,18 @@ func safeTokenError(ctx context.Context, err error) error {
 
 const maxGraphResponse = 12 << 20
 
+// RejectedTokenRefresher refreshes credentials after Graph rejected an
+// unexpired access token. DeviceAuth implements it.
+type RejectedTokenRefresher interface {
+	RefreshRejected(ctx context.Context, expected Mailbox, rejected string) (string, error)
+}
+
 func (g *Graph) get(ctx context.Context, target string, expected Mailbox, out any) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
-	if err != nil || !allowedGraphURL(req.URL) {
-		return &Failure{Kind: FailureGuard}
-	}
 	if g == nil || g.tokens == nil {
 		return &Failure{Kind: FailureNotConfigured}
 	}
 	var token string
+	var err error
 	if source, ok := g.tokens.(MailboxTokenSource); ok && expected != (Mailbox{}) {
 		token, err = source.TokenForMailbox(ctx, expected)
 	} else {
@@ -247,6 +250,25 @@ func (g *Graph) get(ctx context.Context, target string, expected Mailbox, out an
 	}
 	if err != nil {
 		return safeTokenError(ctx, err)
+	}
+	err = g.getWith(ctx, target, token, out)
+	var failure *Failure
+	refresher, ok := g.tokens.(RejectedTokenRefresher)
+	if !ok || !errors.As(err, &failure) || failure.Status != http.StatusUnauthorized {
+		return err
+	}
+	// Story 37: one controlled refresh, then one retry; never a loop.
+	fresh, refreshErr := refresher.RefreshRejected(ctx, expected, token)
+	if refreshErr != nil {
+		return safeTokenError(ctx, refreshErr)
+	}
+	return g.getWith(ctx, target, fresh, out)
+}
+
+func (g *Graph) getWith(ctx context.Context, target, token string, out any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil || !allowedGraphURL(req.URL) {
+		return &Failure{Kind: FailureGuard}
 	}
 	if token == "" || strings.ContainsAny(token, "\r\n\t ") {
 		return &Failure{Kind: FailureReauth}

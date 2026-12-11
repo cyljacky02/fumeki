@@ -51,8 +51,14 @@ func (s *Service) Tick(ctx context.Context, enqueue EnqueueRoundFunc) (TickResul
 	if len(last) == 1 {
 		switch l := last[0]; {
 		case l.State == "queued" || l.State == "running" || l.State == "retry_wait":
-		case l.State == "blocked" && slices.Contains(sourceWideBlocks, l.Reason):
+		case l.State == "blocked" && slices.Contains(sourceWideBlocks, l.Reason) && !l.UpdatedAt.Before(s.startedAt):
+			// Paused until the operator fixes the cause. Re-authentication
+			// and configuration changes need the instance lock, so they
+			// happen across a restart: a block from before this process
+			// started gets exactly one fresh attempt (story 37), never a loop.
 			out.Paused = l.Reason
+		case l.State == "blocked" && slices.Contains(sourceWideBlocks, l.Reason):
+			pollDue = true
 		default:
 			pollDue = now.Sub(l.QueuedAt) >= settings.Poll()
 		}
@@ -224,7 +230,7 @@ func (s *Service) Health(ctx context.Context, actor access.Actor) (SyncHealth, e
 		if pollClass(r.Kind) {
 			if r.State == "blocked" {
 				out.Warnings = append(out.Warnings, "latest sync round is blocked: "+r.Reason)
-				if slices.Contains(sourceWideBlocks, r.Reason) {
+				if slices.Contains(sourceWideBlocks, r.Reason) && !r.UpdatedAt.Before(s.startedAt) {
 					out.Paused = r.Reason
 				}
 			} else if r.State == "retry_wait" {

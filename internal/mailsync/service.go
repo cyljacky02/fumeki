@@ -74,18 +74,19 @@ type Service struct {
 	enqueue    EnqueueFunc
 	queueRound EnqueueRoundFunc
 	now        func() time.Time
+	startedAt  time.Time
 	roundMu    map[string]*sync.Mutex
 	scopeMu    sync.RWMutex
 }
 
 func New(db *store.DB, source MailSource, enqueue EnqueueFunc) *Service {
-	return &Service{db: db, source: source, enqueue: enqueue, now: time.Now, roundMu: map[string]*sync.Mutex{
+	return &Service{db: db, source: source, enqueue: enqueue, now: time.Now, startedAt: time.Now().UTC(), roundMu: map[string]*sync.Mutex{
 		RoundPoll: {}, RoundBackfill: {}, RoundReconcile: {},
 	}}
 }
 
 // SetClock replaces wall time (the TARGETED clock seam).
-func (s *Service) SetClock(now func() time.Time) { s.now = now }
+func (s *Service) SetClock(now func() time.Time) { s.now, s.startedAt = now, now().UTC() }
 
 // SetRoundQueue lets MailSync durably enqueue follow-up rounds (for example a
 // reconciliation after a 410 rebaseline) inside its own transactions.

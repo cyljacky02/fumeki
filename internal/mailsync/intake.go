@@ -337,8 +337,10 @@ func (s *Service) runRound(ctx context.Context, roundID string) (Round, error) {
 	case "complete", "superseded", "blocked":
 		return r, nil
 	case "retry_wait":
-		if wait := r.RetryAt.Sub(s.Now()); r.RetryAt != nil && wait > 0 {
-			return r, &Failure{Kind: FailureKind(r.Reason), RetryAfter: wait}
+		if r.RetryAt != nil {
+			if wait := r.RetryAt.Sub(s.Now()); wait > 0 {
+				return r, &Failure{Kind: FailureKind(r.Reason), RetryAfter: wait}
+			}
 		}
 	}
 	if err := s.db.Write(ctx, func(tx *sql.Tx) error {
@@ -475,31 +477,58 @@ func (s *Service) commitObserved(ctx context.Context, tx *sql.Tx, r *roundRun, p
 	return added, updated, nil
 }
 
-// commitRemoved records folder removals. An item left with no active
-// membership in a selected folder gets an outside_folders Classification
-// Record; its Evidence and case links are untouched.
-func (s *Service) commitRemoved(ctx context.Context, tx *sql.Tx, pc pageContext, folder string, ids []string) (int, error) {
+// commitRemoved records folder removals. Evidence and case links are never
+// touched; an item left with no active membership gets its Classification
+// Record when the round completes (so a move seen as remove-then-add inside
+// one round records nothing).
+func (s *Service) commitRemoved(ctx context.Context, tx *sql.Tx, r *roundRun, pc pageContext, folder string, ids []string) (int, error) {
 	var removed int
 	for _, id := range ids {
-		itemID, err := removeMembership(ctx, tx, pc.mailbox, folder, id, s.Now())
+		itemID, err := removeMembership(ctx, tx, pc.mailbox, r.ID, folder, id, s.Now())
 		if err != nil {
 			return 0, err
 		}
-		if itemID == "" {
-			continue
-		}
-		removed++
-		item, err := readItem(ctx, tx, itemID)
-		if err != nil {
-			return 0, err
-		}
-		if len(observedFolders(item, pc.scope)) == 0 && s.enqueue != nil && item.Candidate {
-			if err := s.enqueue(ctx, tx, item.ID, item.Fingerprint, "outside_folders", nil); err != nil {
-				return 0, err
-			}
+		if itemID != "" {
+			removed++
 		}
 	}
 	return removed, nil
+}
+
+// excludeOrphansTx records outside_folders for items this round left with no
+// active membership in a selected folder.
+func (s *Service) excludeOrphansTx(ctx context.Context, tx *sql.Tx, r *roundRun) error {
+	if s.enqueue == nil {
+		return nil
+	}
+	scope, err := latestScope(ctx, tx)
+	if err != nil {
+		return err
+	}
+	rows, err := tx.QueryContext(ctx, itemSelect+` WHERE m.id IN (SELECT item_id FROM mail_folder_memberships WHERE last_round_id=? AND removed_at<>'')`, r.ID)
+	if err != nil {
+		return err
+	}
+	var orphans []Item
+	for rows.Next() {
+		item, err := scanItem(rows)
+		if err != nil {
+			rows.Close()
+			return err
+		}
+		if len(observedFolders(item, scope)) == 0 && item.Candidate {
+			orphans = append(orphans, item)
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, item := range orphans {
+		if err := s.enqueue(ctx, tx, item.ID, item.Fingerprint, "outside_folders", nil); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // refreshWindowState marks memberships whose email aged out of the rolling
@@ -554,6 +583,9 @@ func (s *Service) completeRound(ctx context.Context, r *roundRun) error {
 			return s.recordRound(ctx, tx, r.ID, "blocked", failed, time.Time{})
 		}
 		if err := s.recordRound(ctx, tx, r.ID, "complete", "", time.Time{}); err != nil {
+			return err
+		}
+		if err := s.excludeOrphansTx(ctx, tx, r); err != nil {
 			return err
 		}
 		if pollClass(r.Kind) && r.cacheOK {

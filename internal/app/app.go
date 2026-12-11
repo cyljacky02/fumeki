@@ -199,6 +199,10 @@ func (a *App) Workers(ctx context.Context) error {
 // schedule is the single-process background scheduler: poll ticks at the
 // configured interval and daily reconciliation, driven by the app clock.
 func (a *App) schedule(ctx context.Context) error {
+	if a.SchedulerInterval <= 0 {
+		<-ctx.Done() // disabled; ticks are driven explicitly
+		return ctx.Err()
+	}
 	ticker := time.NewTicker(a.SchedulerInterval)
 	defer ticker.Stop()
 	for {

@@ -79,7 +79,7 @@ func (s *Service) pollPage(ctx context.Context, r *roundRun, pc pageContext) err
 		if err != nil {
 			return err
 		}
-		removed, err := s.commitRemoved(ctx, tx, pc, p.folder, page.Removed)
+		removed, err := s.commitRemoved(ctx, tx, r, pc, p.folder, page.Removed)
 		if err != nil {
 			return err
 		}

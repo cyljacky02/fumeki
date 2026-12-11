@@ -133,10 +133,10 @@ func persistItem(ctx context.Context, tx *sql.Tx, mailbox Mailbox, roundID, fold
 // removeMembership records that the source no longer holds the item in the
 // folder. It never deletes the Mailbox Item, its Evidence or any case link.
 // It reports the item's row ID when a membership was actually removed.
-func removeMembership(ctx context.Context, tx *sql.Tx, mailbox Mailbox, folder, sourceID string, now time.Time) (string, error) {
+func removeMembership(ctx context.Context, tx *sql.Tx, mailbox Mailbox, roundID, folder, sourceID string, now time.Time) (string, error) {
 	var id string
-	err := tx.QueryRowContext(ctx, `UPDATE mail_folder_memberships SET removed_at=? WHERE folder_id=? AND removed_at='' AND item_id=
-		(SELECT id FROM mailbox_items WHERE tenant_id=? AND mailbox_id=? AND immutable_id=?) RETURNING item_id`, timestamp(now), folder, mailbox.TenantID, mailbox.ID, sourceID).Scan(&id)
+	err := tx.QueryRowContext(ctx, `UPDATE mail_folder_memberships SET removed_at=?,last_round_id=? WHERE folder_id=? AND removed_at='' AND item_id=
+		(SELECT id FROM mailbox_items WHERE tenant_id=? AND mailbox_id=? AND immutable_id=?) RETURNING item_id`, timestamp(now), roundID, folder, mailbox.TenantID, mailbox.ID, sourceID).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}

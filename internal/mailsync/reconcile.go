@@ -108,7 +108,7 @@ func (s *Service) reconcilePage(ctx context.Context, r *roundRun, pc pageContext
 			}
 			added, updated = added+a, updated+u
 		}
-		removed, err := s.commitRemoved(ctx, tx, pc, p.folder, extra)
+		removed, err := s.commitRemoved(ctx, tx, r, pc, p.folder, extra)
 		if err != nil {
 			return err
 		}

@@ -273,7 +273,7 @@ func TestTARGETEDReconcileDedupRespectsRange(t *testing.T) {
 	if rollingAgain.ID != rolling.ID {
 		t.Fatal("repeated rolling-window reconciliation was not deduplicated")
 	}
-	if !disjoint.WindowStart.Equal(now.Add(-144*time.Hour).Truncate(time.Second)) {
+	if !disjoint.WindowStart.Equal(now.Add(-144 * time.Hour).Truncate(time.Second)) {
 		t.Fatalf("disjoint window = %v", disjoint.WindowStart)
 	}
 }

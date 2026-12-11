@@ -97,15 +97,15 @@ func TestTARGETEDCodexHangDoesNotStallMailSync(t *testing.T) {
 		return h.count(`SELECT count(*) FROM jobs WHERE kind='analysis' AND state='running'`) == 1
 	})
 
+	// The first scheduled reconciliation follows the baseline.
+	h.clock.Advance(time.Minute)
+	h.waitRound(h.tick().Reconcile.ID, "complete")
 	for i, id := range []string{"B", "C"} {
 		g.Add(graphMail(id, "inbox", h.clock.Now()))
 		h.clock.Advance(5 * time.Minute)
 		tick := h.tick()
-		if r := h.waitRound(tick.Poll.ID, "complete"); r.Added != 1 {
-			t.Fatalf("poll %d while Codex hangs = %+v", i, r)
-		}
-		if tick.Reconcile != nil {
-			h.waitRound(tick.Reconcile.ID, "complete")
+		if r := h.waitRound(tick.Poll.ID, "complete"); r.Added != 1 || tick.Reconcile != nil {
+			t.Fatalf("poll %d while Codex hangs = %+v (reconcile %v)", i, r, tick.Reconcile)
 		}
 		h.evidenceReady(id)
 	}

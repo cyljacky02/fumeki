@@ -215,6 +215,15 @@ func (s *Service) createRoundTx(ctx context.Context, tx *sql.Tx, req RoundReques
 	}
 	existing, err := scanRound(tx.QueryRowContext(ctx, active+roundGroup+` ORDER BY r.seq DESC LIMIT 1`, args...))
 	if err == nil {
+		// A targeted reconciliation joins the active one for its trigger.
+		for _, folder := range req.FolderIDs {
+			if !slices.Contains(scope.FolderIDs, folder) || req.Kind != RoundReconcile {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO mail_folder_progress(round_id,folder_id) VALUES(?,?) ON CONFLICT DO NOTHING`, existing.ID, folder); err != nil {
+				return Round{}, err
+			}
+		}
 		return existing, nil
 	}
 	if !errors.Is(err, ErrNotFound) {
@@ -361,6 +370,9 @@ func (s *Service) runRound(ctx context.Context, roundID string) (Round, error) {
 	}
 	for {
 		complete, err := s.runPage(ctx, run)
+		if errors.Is(err, errRoundPending) {
+			continue
+		}
 		if err != nil || complete {
 			return s.finish(ctx, roundID, err)
 		}
@@ -574,9 +586,14 @@ func (s *Service) completeRound(ctx context.Context, r *roundRun) error {
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
+	pending := false
 	err = s.db.Write(ctx, func(tx *sql.Tx) error {
 		current, err := readRound(ctx, tx, r.ID)
 		if err != nil || current.State == "superseded" {
+			return err
+		}
+		// A folder may have joined this round since the last read.
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM mail_folder_progress WHERE round_id=? AND done=0)`, r.ID).Scan(&pending); err != nil || pending {
 			return err
 		}
 		if failed != "" {
@@ -596,11 +613,16 @@ func (s *Service) completeRound(ctx context.Context, r *roundRun) error {
 	if err != nil {
 		return err
 	}
+	if pending {
+		return errRoundPending
+	}
 	if failed != "" {
 		return &Failure{Kind: FailureKind(failed)}
 	}
 	return nil
 }
+
+var errRoundPending = errors.New("round has pending folders")
 
 // folderFailure isolates folder-specific failures (permission denied, folder
 // missing, invalid data) so one folder never stalls the others (story 3).

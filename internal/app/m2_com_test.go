@@ -71,7 +71,9 @@ func TestTARGETEDCOMRecurringSyncMoveAndReconcile(t *testing.T) {
 	}
 
 	// A read/unread toggle and one new email.
-	awaitFor(t, 10*time.Second, func() bool { return h.count(`SELECT count(*) FROM jobs WHERE kind='evidence' AND state='succeeded'`) == 3 })
+	awaitFor(t, 10*time.Second, func() bool {
+		return h.count(`SELECT count(*) FROM jobs WHERE kind='evidence' AND state='succeeded'`) == 3
+	})
 	evidenceJobs := h.count(`SELECT count(*) FROM jobs WHERE kind='evidence'`)
 	fake.Touch("00A")
 	h.clock.Advance(5 * time.Minute)

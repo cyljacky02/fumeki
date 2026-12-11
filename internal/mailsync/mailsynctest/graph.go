@@ -169,7 +169,9 @@ func graphTime(t time.Time) string {
 	return t.UTC().Format(time.RFC3339Nano)
 }
 
-func address(a string) map[string]any { return map[string]any{"emailAddress": map[string]string{"address": a}} }
+func address(a string) map[string]any {
+	return map[string]any{"emailAddress": map[string]string{"address": a}}
+}
 
 func (it *GraphItem) metadata() map[string]any {
 	m := map[string]any{"id": it.ID, "changeKey": it.ChangeKey, "subject": it.Subject, "from": address(it.Sender), "internetMessageId": it.MessageID,

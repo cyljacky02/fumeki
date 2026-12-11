@@ -103,3 +103,18 @@ CREATE TABLE mail_reconcile_seen (
   source_id TEXT NOT NULL COLLATE BINARY, PRIMARY KEY(round_id,folder_id,source_id)
 );
 `
+
+// BoundarySchema (M2 review) adds per-folder retry state inside a round and
+// the per-folder event-time policy of each scope version (Q70: Inbox and
+// custom folders by received time, Sent Items by sent time).
+const BoundarySchema = `
+ALTER TABLE mail_folder_progress ADD COLUMN retry_at TEXT NOT NULL DEFAULT '';
+ALTER TABLE mail_folder_progress ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE mail_scope_folder_policy (
+  scope_id TEXT NOT NULL REFERENCES mail_scope_versions(id), folder_id TEXT NOT NULL COLLATE BINARY,
+  event_field TEXT NOT NULL CHECK(event_field IN ('received','sent')), recorded_at TEXT NOT NULL,
+  PRIMARY KEY(scope_id,folder_id)
+);
+CREATE TRIGGER mail_scope_folder_policy_no_update BEFORE UPDATE ON mail_scope_folder_policy BEGIN SELECT RAISE(ABORT, 'immutable folder policy'); END;
+CREATE TRIGGER mail_scope_folder_policy_no_delete BEFORE DELETE ON mail_scope_folder_policy BEGIN SELECT RAISE(ABORT, 'immutable folder policy'); END;
+`

@@ -81,7 +81,7 @@ func (g *graphFixture) metadata(id, messageID string) map[string]any {
 
 func TestTARGETEDPageAtomicityEvidenceAndScope(t *testing.T) {
 	ctx := t.Context()
-	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "mailops"), audit.Schema, jobs.Schema, mailsync.Schema, evidence.Schema, evidence.SubjectSchema, evidence.HeaderSchema, mailsync.SyncSchema, evidence.M2Schema)
+	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "mailops"), audit.Schema, jobs.Schema, mailsync.Schema, evidence.Schema, evidence.SubjectSchema, evidence.HeaderSchema, mailsync.SyncSchema, evidence.M2Schema, mailsync.BoundarySchema)
 	if err != nil {
 		t.Fatal(err)
 	}

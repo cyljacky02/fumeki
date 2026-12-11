@@ -58,10 +58,11 @@ func TestTARGETEDGraphFaultsRebaselineOfflineAndCoverage(t *testing.T) {
 	awaitFor(t, 10*time.Second, func() bool {
 		return h.db.Read.QueryRow(`SELECT available_at FROM jobs WHERE kind='intake' AND job_key=? AND state='retry_wait'`, poll.ID).Scan(&available) == nil
 	})
-	if wait := time.UnixMilli(available).Sub(h.clock.Now()); wait <= 0 || wait > 2*time.Second {
-		t.Fatalf("backoff after first 503 = %v, want (0,2s]", wait)
+	// The failing folder backs off on its own (first step 30 s, capped).
+	if wait := time.UnixMilli(available).Sub(h.clock.Now()); wait <= 0 || wait > 31*time.Second {
+		t.Fatalf("backoff after first 503 = %v, want (0,31s]", wait)
 	}
-	h.clock.Advance(3 * time.Second)
+	h.clock.Advance(31 * time.Second)
 	h.waitRound(poll.ID, "complete")
 
 	// 401: blocked reauth_required; automatic polling pauses; checkpoint kept.
@@ -230,27 +231,67 @@ func TestTARGETEDBackfillConcurrentWithPollOwnsNoCheckpoint(t *testing.T) {
 	}
 }
 
-// TARGETED (story 43 + scheduler liveness): a round whose job exhausts its
-// retries lands in needs_attention with a redacted reason, the round is
-// settled as blocked, and the next tick starts a fresh poll instead of
-// waiting forever behind the dead round.
-func TestTARGETEDExhaustedRetriesNeverStallPolling(t *testing.T) {
+// TARGETED (P03, story 43): a folder whose retries never succeed blocks
+// the round and leaves the job in needs_attention with a redacted reason;
+// the operator retry then reopens and really processes the round (no false
+// success), and retrying the completed round is refused.
+func TestTARGETEDFolderRetriesExhaustedThenOperatorRetry(t *testing.T) {
 	h, g := graphHarness(t)
 	g.Add(graphMail("A", "inbox", h.clock.Now().Add(-time.Hour)))
 	h.setScope(7, "inbox")
 	g.Faults = []*mailsynctest.Fault{{Match: "/messages/delta", Status: 503, Times: 1000}}
 	h.startWorkers()
 	first := h.tick().Poll
+	var jobID int64
 	awaitFor(t, 20*time.Second, func() bool {
 		h.clock.Advance(20 * time.Minute)
-		return h.count(`SELECT count(*) FROM jobs WHERE kind='intake' AND job_key=? AND state='needs_attention'`, first.ID) == 1
+		return h.db.Read.QueryRow(`SELECT id FROM jobs WHERE kind='intake' AND job_key=? AND state='needs_attention'`, first.ID).Scan(&jobID) == nil
 	})
+	if r := h.waitRound(first.ID, "blocked"); r.Reason != "unavailable" {
+		t.Fatalf("round after exhausted folder retries = %+v", r)
+	}
 	var reason string
-	if err := h.db.Read.QueryRow(`SELECT reason FROM jobs WHERE job_key=?`, first.ID).Scan(&reason); err != nil || strings.Contains(reason, "private") || !strings.Contains(reason, "unavailable") {
-		t.Fatalf("exhausted job reason %q, %v", reason, err)
+	if err := h.db.Read.QueryRow(`SELECT reason FROM jobs WHERE id=?`, jobID).Scan(&reason); err != nil || strings.Contains(reason, "private") || !strings.Contains(reason, "unavailable") {
+		t.Fatalf("job reason %q, %v", reason, err)
 	}
 	g.Faults = nil
-	h.clock.Advance(10 * time.Minute)
+	h.api.call("POST", fmt.Sprintf("/jobs/%d/retry", jobID), `{}`, 202, nil)
+	if r := h.waitRound(first.ID, "complete"); r.Added != 1 {
+		t.Fatalf("retried round = %+v", r)
+	}
+	awaitFor(t, 10*time.Second, func() bool { return h.count(`SELECT count(*) FROM jobs WHERE id=? AND state='succeeded'`, jobID) == 1 })
+	if h.lastComplete("inbox") == "" {
+		t.Fatal("retried round did not advance the checkpoint")
+	}
+	h.api.call("POST", fmt.Sprintf("/jobs/%d/retry", jobID), `{}`, 409, nil)
+	var records []struct{ Outcome, Resource string }
+	h.api.call("GET", "/audit", "", 200, &records)
+	audited := false
+	for _, r := range records {
+		audited = audited || (r.Outcome == "retried" && strings.HasPrefix(r.Resource, "job/intake/"))
+	}
+	if !audited {
+		t.Fatal("operator retry not audited")
+	}
+}
+
+// TARGETED (story 43, scheduler liveness): mailbox-wide throttling that
+// outlasts the job's retries settles the round (worker_gave_up) on the next
+// tick, which starts a replacement poll instead of stalling; reopening the
+// old round is refused while the replacement is the active writer.
+func TestTARGETEDAbandonedRoundIsReplacedNotStalled(t *testing.T) {
+	h, g := graphHarness(t)
+	g.Add(graphMail("A", "inbox", h.clock.Now().Add(-time.Hour)))
+	h.setScope(7, "inbox")
+	g.Faults = []*mailsynctest.Fault{{Match: "/messages/delta", Status: 429, RetryAfter: "1", Times: 1000}}
+	h.startWorkers()
+	first := h.tick().Poll
+	var jobID int64
+	awaitFor(t, 20*time.Second, func() bool {
+		h.clock.Advance(20 * time.Minute)
+		return h.db.Read.QueryRow(`SELECT id FROM jobs WHERE kind='intake' AND job_key=? AND state='needs_attention'`, first.ID).Scan(&jobID) == nil
+	})
+	g.Faults = nil
 	next := h.tick()
 	if r := h.waitRound(first.ID, "blocked"); r.Reason != "worker_gave_up" {
 		t.Fatalf("abandoned round = %+v", r)
@@ -258,5 +299,36 @@ func TestTARGETEDExhaustedRetriesNeverStallPolling(t *testing.T) {
 	if next.Poll == nil || next.Poll.ID == first.ID {
 		t.Fatalf("scheduler stayed behind the dead round: %+v", next)
 	}
+	h.api.call("POST", fmt.Sprintf("/jobs/%d/retry", jobID), `{}`, 409, nil)
 	h.waitRound(next.Poll.ID, "complete")
+}
+
+// TARGETED (P03): an operator retry never reopens a round while a newer poll
+// is active (single checkpoint writer) or after its scope was superseded.
+func TestTARGETEDOperatorRetryRefusesUnsafeReopen(t *testing.T) {
+	h, g := graphHarness(t)
+	g.Add(graphMail("A", "inbox", h.clock.Now().Add(-time.Hour)))
+	h.setScope(7, "inbox")
+	g.Faults = []*mailsynctest.Fault{{Match: "/messages/delta", Status: 403, Times: 1}}
+	blocked := h.tick().Poll
+	if _, err := h.runRound(blocked.ID); err == nil {
+		t.Fatal("403 round did not block")
+	}
+	// The job exists (queued); mark it as the worker would after a 403.
+	h.exec(`UPDATE jobs SET state='needs_attention',reason='mail round blocked: permission_denied' WHERE kind='intake'`)
+	var jobID int64
+	if err := h.db.Read.QueryRow(`SELECT id FROM jobs WHERE job_key=?`, blocked.ID).Scan(&jobID); err != nil {
+		t.Fatal(err)
+	}
+	var newer mailsync.Round
+	h.api.call("POST", "/intake", `{}`, 202, &newer)
+	if newer.ID == blocked.ID {
+		t.Fatal("no newer poll")
+	}
+	h.api.call("POST", fmt.Sprintf("/jobs/%d/retry", jobID), `{}`, 409, nil)
+	h.setScope(7, "inbox", "archive")
+	h.api.call("POST", fmt.Sprintf("/jobs/%d/retry", jobID), `{}`, 409, nil)
+	if n := h.count(`SELECT count(*) FROM jobs WHERE id=? AND state='needs_attention'`, jobID); n != 1 {
+		t.Fatal("a refused retry changed the job")
+	}
 }

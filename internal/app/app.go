@@ -26,7 +26,7 @@ import (
 )
 
 func Open(ctx context.Context, dir string) (*store.DB, error) {
-	return store.Open(ctx, dir, audit.Schema, jobs.Schema, mailsync.Schema, evidence.Schema, registry.Schema, decision.Schema, cases.Schema, evidence.SubjectSchema, decision.CompletionSchema, evidence.HeaderSchema, mailsync.SyncSchema, evidence.M2Schema)
+	return store.Open(ctx, dir, audit.Schema, jobs.Schema, mailsync.Schema, evidence.Schema, registry.Schema, decision.Schema, cases.Schema, evidence.SubjectSchema, decision.CompletionSchema, evidence.HeaderSchema, mailsync.SyncSchema, evidence.M2Schema, mailsync.BoundarySchema)
 }
 
 type App struct {
@@ -240,8 +240,7 @@ func (a *App) settleAbandonedRounds(ctx context.Context) error {
 		return err
 	}
 	for _, r := range active {
-		var state, reason string
-		err := a.DB.Read.QueryRowContext(ctx, `SELECT state,reason FROM jobs WHERE kind=? AND job_key=?`, mailsync.JobKind(r.Kind), r.ID).Scan(&state, &reason)
+		state, reason, err := jobs.StateOf(ctx, a.DB, mailsync.JobKind(r.Kind), r.ID)
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
 			if r.Trigger == "manual" && r.QueuedAt.After(a.now().Add(-time.Minute)) {
@@ -260,6 +259,36 @@ func (a *App) settleAbandonedRounds(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+var mailRoundJobs = map[string]bool{"intake": true, "backfill": true, "reconcile": true}
+
+// RetryJob is the operator requeue (story 43). For a mail round it reopens
+// the blocked round in the same transaction, so the worker resumes real work
+// instead of completing a no-op; rounds that may not be reopened (scope
+// changed, newer sync active) are refused.
+func (a *App) RetryJob(ctx context.Context, actor access.Actor, id int64) error {
+	if err := access.Check(ctx, a.DB, actor, "manage", access.Resource{Scope: "local", ID: "jobs"}, false); err != nil {
+		return err
+	}
+	var kind string
+	err := a.DB.Write(ctx, func(tx *sql.Tx) error {
+		job, err := jobs.GetTx(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		kind = job.Kind
+		if mailRoundJobs[job.Kind] {
+			if err := a.Mail.ReopenRoundTx(ctx, tx, job.Key); err != nil {
+				return err
+			}
+		}
+		return jobs.RequeueTx(ctx, tx, id)
+	})
+	if err != nil {
+		return err
+	}
+	return audit.Append(context.WithoutCancel(ctx), a.DB, audit.Record{Actor: actor.ID, Action: "manage", Scope: "local", Resource: fmt.Sprintf("job/%s/%d", kind, id), Outcome: "retried"})
 }
 
 // QueueIntake queues a manual poll round (deduplicated against an active one).
@@ -422,6 +451,10 @@ func workerError(err error, fallback string) error {
 	}
 	if errors.Is(err, mailsync.ErrIntakeBusy) {
 		return jobs.Retry(err, 5*time.Second)
+	}
+	var blocked *mailsync.RoundBlockedError
+	if errors.As(err, &blocked) {
+		return blocked // non-retryable; the reason is a non-secret failure kind
 	}
 	var failure *mailsync.Failure
 	if errors.As(err, &failure) {

@@ -35,7 +35,7 @@ func (stallTokens) Mailbox(context.Context) (mailsync.Mailbox, error) {
 // an intake page stalls until Codex returns (up to the runner deadline).
 func TestTARGETEDScopeChangeDuringAnalysisDoesNotStallIntake(t *testing.T) {
 	ctx := t.Context()
-	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "data"), audit.Schema, mailsync.Schema, mailsync.SyncSchema)
+	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "data"), audit.Schema, mailsync.Schema, mailsync.SyncSchema, mailsync.BoundarySchema)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -135,14 +135,11 @@ func (a *App) Routes(server *web.Server) {
 		return jobs.List(r.Context(), a.DB)
 	})
 	server.Route("POST /api/v1/jobs/{id}/retry", func(w http.ResponseWriter, r *http.Request, actor access.Actor) error {
-		if err := a.checkLocal(r.Context(), actor, "manage", "jobs"); err != nil {
-			return err
-		}
 		id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 		if err != nil || id < 1 {
 			return web.Problem(http.StatusBadRequest, "invalid job ID")
 		}
-		return accepted(w, jobs.Requeue(r.Context(), a.DB, id))
+		return accepted(w, a.RetryJob(r.Context(), actor, id))
 	})
 	query(server, "GET /api/v1/health/sync", func(r *http.Request, actor access.Actor) (Health, error) {
 		return a.Health(r.Context(), actor)
@@ -253,7 +250,7 @@ func respond(w http.ResponseWriter, status int, value any, err error) error {
 		return web.Problem(http.StatusNotFound, "attachment not found")
 	case errors.Is(err, mailsync.ErrInvalidRange), errors.Is(err, mailsync.ErrInvalidSettings):
 		return web.Problem(http.StatusBadRequest, err.Error())
-	case errors.Is(err, mailsync.ErrFoldersBlocked), errors.Is(err, mailsync.ErrSourceChanged), errors.Is(err, mailsync.ErrIntakeBusy):
+	case errors.Is(err, mailsync.ErrFoldersBlocked), errors.Is(err, mailsync.ErrSourceChanged), errors.Is(err, mailsync.ErrIntakeBusy), errors.Is(err, mailsync.ErrRoundNotRetryable):
 		return web.Problem(http.StatusConflict, err.Error())
 	case errors.As(err, &failure):
 		code := http.StatusServiceUnavailable

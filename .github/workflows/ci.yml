@@ -202,4 +202,4 @@ jobs:
           docker run --rm \
             -v mailops-ci-data:/var/lib/mailops \
             -v mailops-ci-secrets:/run/secrets:ro \
-            mailops:ci doctor | grep -q '"schema": 13'
+            mailops:ci doctor | grep -q '"schema": 14'

@@ -343,8 +343,13 @@ func (s *Service) runRound(ctx context.Context, roundID string) (Round, error) {
 		return Round{}, err
 	}
 	switch r.State {
-	case "complete", "superseded", "blocked":
+	case "complete", "superseded":
+		// superseded: a newer scope made the work obsolete by design.
 		return r, nil
+	case "blocked":
+		// Never report a no-op as success: a blocked round needs an
+		// operator retry (ReopenRoundTx) or a fresh round.
+		return r, &RoundBlockedError{Reason: r.Reason}
 	case "retry_wait":
 		if r.RetryAt != nil {
 			if wait := r.RetryAt.Sub(s.Now()); wait > 0 {
@@ -451,9 +456,15 @@ func (s *Service) runPage(ctx context.Context, r *roundRun) (bool, error) {
 		return true, nil
 	}
 	var p folderProgress
-	err = s.db.Read.QueryRowContext(ctx, `SELECT folder_id,next_link,pages,items,generation,baseline,state FROM mail_folder_progress WHERE round_id=? AND done=0 ORDER BY rowid LIMIT 1`, r.ID).
+	// A folder backing off after its own transient failure is skipped until
+	// its retry time, so it never stalls the other folders (story 3).
+	err = s.db.Read.QueryRowContext(ctx, `SELECT folder_id,next_link,pages,items,generation,baseline,state FROM mail_folder_progress
+		WHERE round_id=? AND done=0 AND (retry_at='' OR retry_at<=?) ORDER BY rowid LIMIT 1`, r.ID, timestamp(s.Now())).
 		Scan(&p.folder, &p.next, &p.pages, &p.items, &p.generation, &p.baseline, &p.state)
 	if errors.Is(err, sql.ErrNoRows) {
+		if waiting, err := s.waitForFolders(ctx, r); waiting || err != nil {
+			return false, err
+		}
 		return true, s.completeRound(ctx, r)
 	}
 	if err != nil {
@@ -663,12 +674,87 @@ func (s *Service) completeRound(ctx context.Context, r *roundRun) error {
 		return errRoundPending
 	}
 	if failed != "" {
-		return &Failure{Kind: FailureKind(failed)}
+		return &RoundBlockedError{Reason: failed}
 	}
 	return nil
 }
 
+// RoundBlockedError reports a round that settled as blocked; the reason is
+// a non-secret failure kind. It is not retried automatically.
+type RoundBlockedError struct{ Reason string }
+
+func (e *RoundBlockedError) Error() string { return "mail round blocked: " + e.Reason }
+
+var ErrRoundNotRetryable = errors.New("this round cannot be retried: its scope changed, it is not blocked, or a newer sync round is active; start a new sync instead")
+
+// ReopenRoundTx makes a blocked round runnable again for an operator retry:
+// failed folders are reset and the round is queued. It refuses rounds of a
+// superseded scope, rounds that are not blocked, and a poll while another
+// poll-class round is active, so checkpoints keep a single writer.
+func (s *Service) ReopenRoundTx(ctx context.Context, tx *sql.Tx, roundID string) error {
+	r, err := readRound(ctx, tx, roundID)
+	if err != nil {
+		return err
+	}
+	scope, err := latestScope(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if r.State != "blocked" || r.ScopeID != scope.ID {
+		return ErrRoundNotRetryable
+	}
+	if pollClass(r.Kind) {
+		var active int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM mail_intake_rounds x JOIN mail_intake_events e ON e.seq=(SELECT seq FROM mail_intake_events WHERE round_id=x.id ORDER BY seq DESC LIMIT 1)
+			WHERE x.scope_id=? AND x.kind IN ('poll','baseline') AND x.id<>? AND e.state IN ('queued','running','retry_wait')`, r.ScopeID, r.ID).Scan(&active); err != nil {
+			return err
+		}
+		if active > 0 {
+			return ErrRoundNotRetryable
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE mail_folder_progress SET done=0,state=CASE WHEN state='failed' THEN '' ELSE state END,reason='',retry_at='',attempts=0,completed_at=''
+		WHERE round_id=? AND (state='failed' OR done=0)`, r.ID); err != nil {
+		return err
+	}
+	return s.recordRound(ctx, tx, r.ID, "queued", "operator_retry", time.Time{})
+}
+
 var errRoundPending = errors.New("round has pending folders")
+
+// maxFolderAttempts bounds folder-local transient retries within a round;
+// then the folder is blocked with a Sync Gap and the round settles.
+const maxFolderAttempts = 5
+
+// waitForFolders records retry_wait for the round when every unfinished
+// folder is backing off, and returns a retryable failure carrying the
+// earliest folder retry time.
+func (s *Service) waitForFolders(ctx context.Context, r *roundRun) (bool, error) {
+	var next, reason string
+	err := s.db.Read.QueryRowContext(ctx, `SELECT retry_at,reason FROM mail_folder_progress WHERE round_id=? AND done=0 ORDER BY retry_at LIMIT 1`, r.ID).Scan(&next, &reason)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	at := parseTime(next)
+	if reason == "" {
+		reason = string(FailureUnavailable)
+	}
+	if err := s.db.Write(ctx, func(tx *sql.Tx) error { return s.recordRound(ctx, tx, r.ID, "retry_wait", reason, at) }); err != nil {
+		return true, err
+	}
+	return true, &Failure{Kind: FailureKind(reason), RetryAfter: max(at.Sub(s.Now()), time.Second)}
+}
+
+// folderRetryDelay is capped exponential backoff for one folder.
+func folderRetryDelay(attempts int, after time.Duration) time.Duration {
+	if after > 0 {
+		return min(after, time.Hour)
+	}
+	return min(30*time.Second<<min(attempts-1, 10), 15*time.Minute)
+}
 
 // folderFailure isolates folder-specific failures (permission denied, folder
 // missing, invalid data) so one folder never stalls the others (story 3).
@@ -680,6 +766,24 @@ func (s *Service) folderFailure(ctx context.Context, r *roundRun, folder string,
 	}
 	switch failure.Kind {
 	case FailureDenied, FailureMissing, FailureInvalid, FailureTooLarge:
+	case FailureUnavailable:
+		// Folder-local transient fault (5xx, timeout): this folder backs off
+		// on its own; throttling and authentication stay mailbox-wide.
+		var attempts int
+		err := s.db.Write(ctx, func(tx *sql.Tx) error {
+			if err := tx.QueryRowContext(ctx, `UPDATE mail_folder_progress SET attempts=attempts+1 WHERE round_id=? AND folder_id=? RETURNING attempts`, r.ID, folder).Scan(&attempts); err != nil {
+				return err
+			}
+			if attempts >= maxFolderAttempts {
+				return nil
+			}
+			retry := s.Now().Add(folderRetryDelay(attempts, failure.RetryAfter))
+			_, err := tx.ExecContext(ctx, `UPDATE mail_folder_progress SET retry_at=?,reason=? WHERE round_id=? AND folder_id=?`, timestamp(retry), string(failure.Kind), r.ID, folder)
+			return err
+		})
+		if err != nil || attempts < maxFolderAttempts {
+			return err
+		}
 	default:
 		return s.pageFailure(ctx, r.ID, cause)
 	}

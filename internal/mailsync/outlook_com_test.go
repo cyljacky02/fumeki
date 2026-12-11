@@ -43,7 +43,7 @@ func TestParseTransportHeadersExtractsOnlyFoldedCorrelationHeaders(t *testing.T)
 
 func TestOutlookCOMAdapterEndToEndIntakeAndReplyHeaders(t *testing.T) {
 	ctx := context.Background()
-	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "data"), audit.Schema, Schema, SyncSchema)
+	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "data"), audit.Schema, Schema, SyncSchema, BoundarySchema)
 	if err != nil {
 		t.Fatal(err)
 	}

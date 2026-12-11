@@ -98,17 +98,37 @@ func List(ctx context.Context, db *store.DB) ([]Job, error) {
 }
 
 func Requeue(ctx context.Context, db *store.DB, id int64) error {
-	return db.Write(ctx, func(tx *sql.Tx) error {
-		result, err := tx.ExecContext(ctx, `UPDATE jobs SET state='queued',available_at=0,attempts=0,reason='',retry_generation=retry_generation+1 WHERE id=? AND state IN ('retry_wait','needs_attention')`, id)
-		if err != nil {
-			return err
-		}
-		n, err := result.RowsAffected()
-		if n == 0 && err == nil {
-			return sql.ErrNoRows
-		}
+	return db.Write(ctx, func(tx *sql.Tx) error { return RequeueTx(ctx, tx, id) })
+}
+
+// RequeueTx requeues a retry_wait or needs_attention job inside the
+// caller's transaction, so the owner of the work can reopen it atomically.
+func RequeueTx(ctx context.Context, tx *sql.Tx, id int64) error {
+	result, err := tx.ExecContext(ctx, `UPDATE jobs SET state='queued',available_at=0,attempts=0,reason='',retry_generation=retry_generation+1 WHERE id=? AND state IN ('retry_wait','needs_attention')`, id)
+	if err != nil {
 		return err
-	})
+	}
+	n, err := result.RowsAffected()
+	if n == 0 && err == nil {
+		return sql.ErrNoRows
+	}
+	return err
+}
+
+// GetTx reads one job.
+func GetTx(ctx context.Context, tx *sql.Tx, id int64) (Job, error) {
+	j := Job{ID: id}
+	var payload string
+	err := tx.QueryRowContext(ctx, `SELECT kind,job_key,payload,attempts,state,reason FROM jobs WHERE id=?`, id).Scan(&j.Kind, &j.Key, &payload, &j.Attempts, &j.State, &j.Reason)
+	j.Payload = json.RawMessage(payload)
+	return j, err
+}
+
+// StateOf reports the state and reason of the job with this kind and key
+// (sql.ErrNoRows when there is none).
+func StateOf(ctx context.Context, db *store.DB, kind, key string) (state, reason string, err error) {
+	err = db.Read.QueryRowContext(ctx, `SELECT state,reason FROM jobs WHERE kind=? AND job_key=?`, kind, key).Scan(&state, &reason)
+	return state, reason, err
 }
 
 type options struct {

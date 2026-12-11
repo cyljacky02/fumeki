@@ -25,3 +25,33 @@ To unblock the Windows M1 local workflow without spoofing third-party OAuth clie
 
 - Classic Outlook COM `EntryID` is store-scoped and may change if an email is moved across folders (unlike Graph `ImmutableId`); `evidence` continues to correlate logical emails via `InternetMessageID`.
 - Live verification using `-source outlook-com` is recorded honestly as **Local Classic Outlook POC**; Spec #2 Live Graph acceptance remains `BLOCKED` until an IT-approved Graph `Mail.Read` client is available.
+
+## Addendum (M2, 2026-12-11): identity across moves, stable paging, cache state, attachment bytes
+
+Issue #22 (review items P1–P3) needs four Classic Outlook COM rules. The Windows host spike that should confirm them has **not run yet**, so every rule below is TARGETED only (verified against `mailsynctest.FakeOutlook`, an independent Go implementation of the JSON contract), never LIVE.
+
+- **Move-detection rule (stories 19, 25).**
+  - `EntryID` is treated as not move-stable. A move is a copy plus a delete.
+  - A source ID that is new locally is treated as the same Mailbox Item when exactly one existing item matches its identity evidence: canonical Message-ID, sender and sent time.
+  - The match is rebound only if one of these holds:
+    - the existing item has no active folder membership; or
+    - the source confirms its old `EntryID` is gone (the `item` operation returns `not_found`).
+  - On rebind, the row keeps its ID, Evidence, Logical Email and Case Email Links. Only `immutable_id` changes, and `mail_source_id_history` (append-only) records the old and new IDs and the rule used.
+  - If the old ID still exists, the new ID is a distinct copy. The two copies get separate Mailbox Items, and Evidence deduplicates them into one Logical Email.
+  - Graph keeps Immutable ID semantics and skips this rule (`stableIDs()`).
+  - The spike candidates `PR_SEARCH_KEY` and a store immutable entry ID are not used yet. Reopen this rule if the spike shows one of them survives a move.
+- **Stable paging (P1).** The offset pagination is replaced by option (a) from issue #22: a `(LastModificationTime, EntryID)` watermark cursor.
+  - The `sync` operation returns items strictly after the watermark, in ascending order. An item that is modified or inserted mid-round moves past the watermark and is never skipped. Repeats are harmless because ingestion is idempotent.
+  - A poll round resumes from the committed watermark minus the overlap setting (default 10 minutes). The cursor also carries a floor, so an idle round never moves the checkpoint backwards.
+  - Backfill uses the same scan, bounded by its date range.
+- **Independent reconciliation (A02).** The `ids` operation enumerates the folder through `Folder.GetTable()` with only the columns `EntryID`, `MessageClass`, `ReceivedTime` and `SentOn`, filtered by received or sent time. It never uses the modification-time scan. If more than 40,000 IDs fall in one window, the operation fails and reports a `reconcile_unresolved` Sync Gap instead of truncating.
+- **Cache state (P2).**
+  - Every round reads `Namespace.ExchangeConnectionMode` and `Namespace.Offline`.
+  - The modes `100/200/300/400` (offline or disconnected), `500` (headers only) and `Offline=true` open an open-ended `outlook_cache_unsynced` Sync Gap per folder. The round still reads the cache.
+  - After reconnecting, items synchronised while Outlook was offline can carry modification times behind the committed watermark. So the first successful connected poll does not close the gap itself. Instead it enqueues a reconciliation, and the gap closes only when that independent reconciliation covers it with zero unresolved differences.
+- **Attachment bytes (P3).**
+  - Bytes are read in memory from `PR_ATTACH_DATA_BIN` (`0x37010102`) through `PropertyAccessor`. Only file attachments (`Type=1`) are read, and both `Attachment.Size` and the byte length are checked against the 8 MiB cap.
+  - `SaveAsFile` is never used, so no temporary file is written.
+  - The spike must confirm that `PropertyAccessor` can read large binary properties on the operator's store. If it cannot, the fallback is a private per-request directory under the data directory, deleted after streaming and swept on startup, as specified in #22. That fallback is not implemented.
+
+Pending LIVE (Local Classic Outlook) checks are listed in `docs/m2-evidence.md`.

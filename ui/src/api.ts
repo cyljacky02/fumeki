@@ -10,7 +10,96 @@ export type Doctor = Record<string, unknown>
 export type Folder = { id: string; name: string; parent_id?: string }
 export type ScopeInput = { folder_ids: string[]; days: number }
 export type Scope = ScopeInput & { id: string }
-export type Round = { id: string; scope_id: string; state: string; reason?: string; pages: number; items: number; window_start?: string; window_end?: string; retry_at?: string }
+export type Round = {
+  id: string
+  scope_id: string
+  kind?: 'poll' | 'baseline' | 'backfill' | 'reconcile'
+  trigger?: string
+  state: string
+  reason?: string
+  pages: number
+  items: number
+  added?: number
+  updated?: number
+  removed?: number
+  missing?: number
+  unresolved?: number
+  matched?: number
+  window_start?: string
+  window_end?: string
+  cutoff_at?: string
+  queued_at?: string
+  updated_at?: string
+  retry_at?: string
+}
+export type Gap = {
+  id: string
+  scope_id: string
+  folder_id: string
+  kind: string
+  interval_start: string
+  interval_end: string | null
+  opened_at: string
+  round_id: string
+  detail: string
+  resolved_at: string | null
+  resolution_round_id?: string
+  resolution_detail?: string
+}
+export type FolderCheckpoint = {
+  folder_id: string
+  sync_mode: string
+  generation: number
+  state: string
+  reason?: string
+  baseline_established_at: string | null
+  last_complete_at: string | null
+  stale: boolean
+  open_gaps: number
+}
+export type Coverage = {
+  status: 'covered' | 'partial' | 'unknown'
+  interval: { start: string; end: string }
+  known_at: string
+  reason?: string
+  folders?: { folder_id: string; status: string; observed_from: string; observed_to: string }[] | null
+  gaps?: Gap[] | null
+}
+export type SyncSettings = { poll_seconds: number; reconcile_seconds: number; overlap_seconds: number; offline_seconds: number; updated_at?: string }
+export type KindBacklog = { kind: string; queued: number; running: number; retry_wait: number; needs_attention: number }
+export type Health = {
+  sync: {
+    folders?: FolderCheckpoint[] | null
+    open_gaps?: Gap[] | null
+    recent_rounds?: Round[] | null
+    latest_reconcile?: Round | null
+    coverage: Coverage
+    paused?: string
+    data_may_be_incomplete: boolean
+    warnings?: string[] | null
+  }
+  processing_backlog: { kinds?: KindBacklog[] | null; attention?: Job[] | null }
+  observation_boundary: {
+    source_mode: 'graph_delta' | 'com_watermark' | 'unconfigured' | string
+    scope_id: string
+    folder_ids?: string[] | null
+    days: number
+    window_start: string
+    window_end: string
+    backfills?: { start: string; end: string }[] | null
+    schedule: SyncSettings
+    unobservable: string
+  }
+}
+export type Attachment = {
+  id: string
+  name: string
+  content_type: string
+  size_bytes: number
+  is_inline: boolean
+  fetch_status: 'unfetched' | 'fetched' | 'too_large' | 'failed' | string
+  fetched_at?: string
+}
 export type Job = { id: number; kind: string; state: string; attempts: number; reason?: string }
 export type MailItem = {
   id: string
@@ -20,6 +109,8 @@ export type MailItem = {
   received_at?: string
   sent_at?: string
   folder_ids?: string[] | null
+  removed_folder_ids?: string[] | null
+  has_attachments?: boolean
   candidate: boolean
   reason?: string
 }
@@ -29,7 +120,7 @@ export type Evidence = {
   identity_state?: string
   status: string
   reason?: string
-  revision?: { id: string; body_text?: string; recorded_at?: string } | null
+  revision?: { id: string; body_text?: string; recorded_at?: string; attachments?: Attachment[] | null } | null
 }
 export type Issue = { slot: number; title: string; system_id: string; owner_id: string; evidence_ids: string[]; proposal_id?: string }
 export type Proposal = {
@@ -110,7 +201,7 @@ export async function request<T>(path: string, { body, csrf, signal, method = bo
   body?: unknown
   csrf?: string
   signal?: AbortSignal
-  method?: 'GET' | 'POST' | 'DELETE'
+  method?: 'GET' | 'POST' | 'PUT' | 'DELETE'
 } = {}): Promise<T> {
   const headers = new Headers({ Accept: 'application/json' })
   if (body !== undefined) headers.set('Content-Type', 'application/json')
@@ -133,6 +224,43 @@ export async function request<T>(path: string, { body, csrf, signal, method = bo
   }
   if (data === undefined) throw new Error('The local server did not return JSON.')
   return data as T
+}
+
+// downloadAttachment fetches attachment bytes with the session header and
+// saves them through a temporary object URL. The content is never rendered
+// or opened: it is typed as opaque octet-stream and handed to <a download>.
+export async function downloadAttachment(itemID: string, attachment: Attachment, csrf?: string): Promise<void> {
+  const headers = new Headers({ Accept: 'application/octet-stream' })
+  const token = csrf ?? sessionToken()
+  if (token) headers.set('X-CSRF-Token', token)
+  const response = await fetch(`/api/v1/mail/items/${encodeURIComponent(itemID)}/attachments/${encodeURIComponent(attachment.id)}`, {
+    credentials: 'same-origin',
+    cache: 'no-store',
+    redirect: 'error',
+    headers,
+  })
+  if (!response.ok) {
+    const data = await response.json().catch(() => undefined)
+    const detail = typeof data?.error === 'string' ? data.error : response.statusText
+    const message = response.status === 413 ? `This attachment is too large to download${detail ? ` (${detail})` : ''}.`
+      : response.status === 404 ? 'This attachment was not found. Refresh the email body and try again.'
+      : detail || `Download failed (${response.status})`
+    throw new APIError(response.status, message, [])
+  }
+  const blob = new Blob([await response.arrayBuffer()], { type: 'application/octet-stream' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = attachment.name || 'attachment.bin'
+  link.rel = 'noopener'
+  link.style.display = 'none'
+  document.body.append(link)
+  try {
+    link.click()
+  } finally {
+    link.remove()
+    window.setTimeout(() => URL.revokeObjectURL(url), 10_000)
+  }
 }
 
 export function mailPath(id: string): string {

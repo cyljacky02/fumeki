@@ -141,7 +141,7 @@ func (s *Service) Health(ctx context.Context, actor access.Actor) (SyncHealth, e
 	if err := s.check(ctx, actor, "read", "mail-health", false); err != nil {
 		return SyncHealth{}, err
 	}
-	out := SyncHealth{Folders: []FolderHealth{}, OpenGaps: []Gap{}, Warnings: []string{}}
+	out := SyncHealth{Folders: []FolderHealth{}, OpenGaps: []Gap{}, RecentRounds: []Round{}, Warnings: []string{}}
 	settings, err := s.settings(ctx, s.db.Read)
 	if err != nil {
 		return out, err

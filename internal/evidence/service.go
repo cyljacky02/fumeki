@@ -31,15 +31,15 @@ type Detail struct {
 }
 
 type Revision struct {
-	ID               string    `json:"id"`
-	ItemID           string    `json:"item_id"`
-	Fingerprint      string    `json:"fingerprint"`
-	BodyHTML         string    `json:"body_html"`
-	BodyText         string    `json:"body_text"`
-	Subject          *string   `json:"subject"`
-	InReplyTo        []string  `json:"in_reply_to"`
-	References       []string  `json:"references"`
-	ContentType      string    `json:"content_type"`
+	ID               string       `json:"id"`
+	ItemID           string       `json:"item_id"`
+	Fingerprint      string       `json:"fingerprint"`
+	BodyHTML         string       `json:"body_html"`
+	BodyText         string       `json:"body_text"`
+	Subject          *string      `json:"subject"`
+	InReplyTo        []string     `json:"in_reply_to"`
+	References       []string     `json:"references"`
+	ContentType      string       `json:"content_type"`
 	SanitizerVersion string       `json:"sanitizer_version"`
 	RecordedAt       time.Time    `json:"recorded_at"`
 	Attachments      []Attachment `json:"attachments"`

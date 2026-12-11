@@ -126,17 +126,17 @@ type outlookAttachmentResponse struct {
 }
 
 type outlookBodyResponse struct {
-	OK               bool   `json:"ok"`
-	ErrorKind        string `json:"error_kind,omitempty"`
-	Detail           string `json:"detail,omitempty"`
-	ID               string `json:"id,omitempty"`
-	FolderID         string `json:"folder_id,omitempty"`
-	ChangeKey        string `json:"change_key,omitempty"`
-	ContentType      string `json:"content_type,omitempty"`
-	Content          string `json:"content,omitempty"`
-	InReplyTo        string `json:"in_reply_to,omitempty"`
-	References       string `json:"references,omitempty"`
-	TransportHeaders string `json:"transport_headers,omitempty"`
+	OK               bool                `json:"ok"`
+	ErrorKind        string              `json:"error_kind,omitempty"`
+	Detail           string              `json:"detail,omitempty"`
+	ID               string              `json:"id,omitempty"`
+	FolderID         string              `json:"folder_id,omitempty"`
+	ChangeKey        string              `json:"change_key,omitempty"`
+	ContentType      string              `json:"content_type,omitempty"`
+	Content          string              `json:"content,omitempty"`
+	InReplyTo        string              `json:"in_reply_to,omitempty"`
+	References       string              `json:"references,omitempty"`
+	TransportHeaders string              `json:"transport_headers,omitempty"`
 	Attachments      []outlookAttachment `json:"attachments,omitempty"`
 }
 

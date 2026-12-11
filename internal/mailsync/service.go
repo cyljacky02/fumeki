@@ -117,7 +117,6 @@ type Range struct {
 	End   time.Time `json:"end"`
 }
 
-
 func (s *Service) check(ctx context.Context, actor access.Actor, action access.Action, id string, sensitive bool) error {
 	return access.Check(ctx, s.db, actor, action, access.Resource{ID: id, Scope: "mailbox"}, sensitive)
 }

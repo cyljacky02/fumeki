@@ -128,6 +128,9 @@ type Boundary struct {
 type SyncHealth struct {
 	Folders         []FolderHealth `json:"folders"`
 	OpenGaps        []Gap          `json:"open_gaps"`
+	// HistoricalGaps are unresolved gaps entirely before the current
+	// rolling window: still uncertain history, not a current-boundary alert.
+	HistoricalGaps []Gap `json:"historical_gaps"`
 	RecentRounds    []Round        `json:"recent_rounds"`
 	LatestReconcile *Round         `json:"latest_reconcile"`
 	Coverage        Coverage       `json:"coverage"`
@@ -143,7 +146,7 @@ func (s *Service) Health(ctx context.Context, actor access.Actor) (SyncHealth, e
 	if err := s.check(ctx, actor, "read", "mail-health", false); err != nil {
 		return SyncHealth{}, err
 	}
-	out := SyncHealth{Folders: []FolderHealth{}, OpenGaps: []Gap{}, RecentRounds: []Round{}, Warnings: []string{}}
+	out := SyncHealth{Folders: []FolderHealth{}, OpenGaps: []Gap{}, HistoricalGaps: []Gap{}, RecentRounds: []Round{}, Warnings: []string{}}
 	settings, err := s.settings(ctx, s.db.Read)
 	if err != nil {
 		return out, err
@@ -165,8 +168,16 @@ func (s *Service) Health(ctx context.Context, actor access.Actor) (SyncHealth, e
 	}
 	out.Boundary.ScopeID, out.Boundary.FolderIDs, out.Boundary.Days, out.Boundary.Backfills = scope.ID, scope.FolderIDs, scope.Days, scope.Backfills
 	out.Boundary.WindowStart, out.Boundary.WindowEnd = now.AddDate(0, 0, -scope.Days), now
-	if out.OpenGaps, err = s.gaps(ctx, ` WHERE g.scope_id=? AND x.gap_id IS NULL`, scope.ID); err != nil {
+	unresolved, err := s.gaps(ctx, ` WHERE g.scope_id=? AND x.gap_id IS NULL`, scope.ID)
+	if err != nil {
 		return out, err
+	}
+	for _, g := range unresolved {
+		if g.End != nil && !g.End.After(out.Boundary.WindowStart) {
+			out.HistoricalGaps = append(out.HistoricalGaps, g)
+		} else {
+			out.OpenGaps = append(out.OpenGaps, g)
+		}
 	}
 	coveredTo, unsynced := now, false
 	for _, folder := range scope.FolderIDs {

@@ -121,9 +121,8 @@ func (s *Service) reconcilePage(ctx context.Context, r *roundRun, pc pageContext
 		if !r.cacheOK {
 			return nil
 		}
-		full := !r.WindowStart.After(r.CutoffAt.AddDate(0, 0, -pc.scope.Days).Add(time.Minute))
 		return s.resolveGapsTx(ctx, tx, r, p.folder, []string{"rebaseline_410", "offline_unverifiable", "reconcile_unresolved", "filter_cap", "outlook_cache_unsynced"},
-			&coverWindow{Range: Range{Start: r.WindowStart, End: r.WindowEnd}, cutoff: r.CutoffAt, full: full})
+			&coverWindow{Range: Range{Start: r.WindowStart, End: r.WindowEnd}, cutoff: r.CutoffAt})
 	})
 }
 

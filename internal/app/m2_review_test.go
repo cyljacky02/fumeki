@@ -2,6 +2,7 @@ package app_test
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -65,5 +66,77 @@ func TestTARGETEDFolderLocalRetryDoesNotStallHealthyFolder(t *testing.T) {
 	h.clock.Advance(5 * time.Minute)
 	if r, err := h.runRound(poll.ID); err != nil || r.State != "complete" || h.lastComplete("inbox") == inboxBefore {
 		t.Fatalf("failing folder did not resume: %+v, %v", r, err)
+	}
+}
+
+// TARGETED (P01, stories 33-35): a reconciliation that covers only the
+// in-window part of an older gap resolves just that part; the unobserved
+// remainder stays an open (historical) gap, so SyncCoverage never certifies
+// it, while it no longer raises the current-boundary warning.
+func TestTARGETEDPartialGapCoverageIsNotCertified(t *testing.T) {
+	h, g := graphHarness(t)
+	t0 := h.clock.Now()
+	g.Add(graphMail("A", "inbox", t0.Add(-time.Hour)))
+	locked := &mailsynctest.GraphItem{ID: "Locked", Folder: "inbox", Subject: "locked", Sender: requester, MessageID: "<locked@example.invalid>",
+		Received: t0.Add(-time.Hour), Sent: t0.Add(-time.Hour), Body: "x", HiddenFromDelta: true, Forbidden: true}
+	g.Add(locked)
+	h.setScope(7, "inbox")
+	if _, err := h.runRound(h.tick().Poll.ID); err != nil {
+		t.Fatal(err)
+	}
+	h.clock.Advance(time.Minute)
+	rec := h.tick().Reconcile
+	if r, err := h.runRound(rec.ID); err != nil || r.Unresolved != 1 {
+		t.Fatalf("reconcile with an inaccessible item = %+v, %v", r, err)
+	}
+	var gaps []mailsync.Gap
+	h.api.call("GET", "/mail/gaps", "", 200, &gaps)
+	if len(gaps) != 1 || gaps[0].Kind != "reconcile_unresolved" {
+		t.Fatalf("gaps = %+v", gaps)
+	}
+	original := gaps[0]
+	// Three days later the item is accessible; the scheduled reconciliation
+	// covers today's rolling window, which starts after the gap began.
+	locked.Forbidden = false
+	h.clock.Advance(3 * 24 * time.Hour)
+	for _, tick := range []mailsync.TickResult{h.tick()} {
+		if tick.Poll != nil {
+			h.runRound(tick.Poll.ID)
+		}
+		if tick.Reconcile == nil {
+			t.Fatal("no scheduled reconciliation")
+		}
+		if r, err := h.runRound(tick.Reconcile.ID); err != nil || r.Unresolved != 0 {
+			t.Fatalf("second reconcile = %+v, %v", r, err)
+		}
+	}
+	windowStart := h.clock.Now().AddDate(0, 0, -7)
+	coverage := func(start, end time.Time) string {
+		var c mailsync.Coverage
+		h.api.call("GET", fmt.Sprintf("/mail/coverage?start=%s&end=%s&known_at=%s", start.Format(time.RFC3339), end.Format(time.RFC3339), h.clock.Now().Add(time.Second).Format(time.RFC3339)), "", 200, &c)
+		return c.Status
+	}
+	if s := coverage(original.Start.Add(time.Hour), windowStart.Add(-time.Hour)); s != mailsync.CoveragePartial {
+		t.Fatalf("unverified older span reported %s", s)
+	}
+	if s := coverage(windowStart.Add(time.Hour), h.clock.Now().Add(-time.Hour)); s != mailsync.CoverageCovered && s != mailsync.CoverageUnknown {
+		t.Fatalf("verified span reported %s", s)
+	}
+	h.api.call("GET", "/mail/gaps", "", 200, &gaps)
+	var resolved, remainder int
+	for _, gap := range gaps {
+		switch {
+		case gap.ID == original.ID && gap.ResolvedAt != nil:
+			resolved++
+		case gap.ID != original.ID && gap.ResolvedAt == nil && gap.End != nil && !gap.End.After(windowStart.Add(time.Second)) && gap.Start.Equal(original.Start):
+			remainder++
+		}
+	}
+	if resolved != 1 || remainder != 1 {
+		t.Fatalf("gap history = %+v", gaps)
+	}
+	health := h.health()
+	if len(health.Sync.OpenGaps) != 0 || len(health.Sync.HistoricalGaps) != 1 {
+		t.Fatalf("health gaps: open %+v historical %+v", health.Sync.OpenGaps, health.Sync.HistoricalGaps)
 	}
 }

@@ -108,7 +108,7 @@ func (s *Service) resolveGapsTx(ctx context.Context, tx *sql.Tx, r *roundRun, fo
 	if err != nil {
 		return err
 	}
-	var resolve []string
+	var resolve, split []Gap
 	for rows.Next() {
 		g, err := scanGap(rows)
 		if err != nil {
@@ -118,20 +118,39 @@ func (s *Service) resolveGapsTx(ctx context.Context, tx *sql.Tx, r *roundRun, fo
 		if !slices.Contains(kinds, g.Kind) {
 			continue
 		}
-		if covering != nil && !covering.covers(g) {
-			continue
+		switch {
+		case covering == nil || covering.covers(g):
+			resolve = append(resolve, g)
+		case covering.coversTail(g):
+			split = append(split, g)
 		}
-		resolve = append(resolve, g.ID)
 	}
 	if err := rows.Close(); err != nil {
 		return err
 	}
+	now := timestamp(s.Now())
 	detail := "folder synced successfully"
 	if covering != nil {
 		detail = "independent reconciliation covered the interval with zero unresolved differences"
 	}
-	for _, id := range resolve {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO mail_sync_gap_resolutions(gap_id,resolved_at,resolution_round_id,detail) VALUES(?,?,?,?)`, id, timestamp(s.Now()), r.ID, detail); err != nil {
+	for _, g := range resolve {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO mail_sync_gap_resolutions(gap_id,resolved_at,resolution_round_id,detail) VALUES(?,?,?,?)`, g.ID, now, r.ID, detail); err != nil {
+			return err
+		}
+	}
+	// A reconciliation that observed only the tail of a gap proves nothing
+	// about the head: resolve the gap for the verified tail and carry the
+	// unverified head forward as a new gap, so history stays auditable and
+	// SyncCoverage never certifies an unobserved interval.
+	for _, g := range split {
+		remainder := opaqueID()
+		if _, err := tx.ExecContext(ctx, `INSERT INTO mail_sync_gaps(id,tenant_id,mailbox_id,scope_id,folder_id,kind,interval_start,interval_end,opened_at,round_id,detail)
+			SELECT ?,tenant_id,mailbox_id,scope_id,folder_id,kind,interval_start,?,?,?,? FROM mail_sync_gaps WHERE id=?`,
+			remainder, timestamp(covering.Start), now, r.ID, "unverified remainder of gap "+g.ID, g.ID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO mail_sync_gap_resolutions(gap_id,resolved_at,resolution_round_id,detail) VALUES(?,?,?,?)`,
+			g.ID, now, r.ID, "reconciliation verified from "+timestamp(covering.Start)+"; the earlier part remains open as gap "+remainder); err != nil {
 			return err
 		}
 	}
@@ -141,22 +160,28 @@ func (s *Service) resolveGapsTx(ctx context.Context, tx *sql.Tx, r *roundRun, fo
 type coverWindow struct {
 	Range
 	cutoff time.Time
-	// full means the round spanned the whole rolling window at its cutoff,
-	// so any part of a gap before Start has aged out of the boundary.
-	full bool
 }
 
-// covers reports whether a completed reconciliation covered a gap. An
-// open-ended gap is covered when it opened before the round's cutoff.
-func (w coverWindow) covers(g Gap) bool {
+// gapEnd is a gap's effective end for a round: an open-ended gap ends at
+// the round's cutoff.
+func (w coverWindow) gapEnd(g Gap) (time.Time, bool) {
 	end := w.cutoff
 	if g.End != nil {
 		end = *g.End
 	}
-	if g.OpenedAt.After(w.cutoff) || end.After(w.End) {
-		return false
-	}
-	return w.full || !g.Start.Before(w.Start)
+	return end, !g.OpenedAt.After(w.cutoff) && !end.After(w.End)
+}
+
+// covers reports whether a completed reconciliation observed the whole gap.
+func (w coverWindow) covers(g Gap) bool {
+	_, ok := w.gapEnd(g)
+	return ok && !g.Start.Before(w.Start)
+}
+
+// coversTail reports whether the round observed only the gap's later part.
+func (w coverWindow) coversTail(g Gap) bool {
+	end, ok := w.gapEnd(g)
+	return ok && g.Start.Before(w.Start) && end.After(w.Start)
 }
 
 // Coverage answers SyncCoverage(source, interval, knownAt).

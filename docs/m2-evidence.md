@@ -74,7 +74,7 @@ Before the run, start `mailops serve` with `-source outlook-com` on a new build.
 
 | # | Check | Pass criterion |
 |---|---|---|
-| 1 | Move one test-irrelevant email between two selected folders in Outlook | one Mailbox Item; Mail detail shows the new folder and "Removed from" the old one; record whether EntryID changed |
+| 1 | Move one test-irrelevant email between two selected folders; separately copy one into a selected folder | move: one Mailbox Item showing the new folder and "Removed from" the old one; copy: a distinct item. Record whether EntryID and `CreationTime` change on move and on copy (P06 rule) |
 | 2 | Mark an email read during a poll | no new evidence job; nothing skipped |
 | 3 | Switch Outlook to Work Offline and back | `outlook_cache_unsynced` gap opens, then resolves after reconnect and reconciliation; record `ExchangeConnectionMode` values |
 | 4 | Download one small (<4 KB) and one larger (~1 MB) attachment | bytes match; the small one uses `PropertyAccessor`, the larger one `SaveAsFile` into `attachment-scratch`, which is empty afterwards |
@@ -84,18 +84,36 @@ Before the run, start `mailops serve` with `-source outlook-com` on a new build.
 | 8 | Close Outlook for one poll, then reopen it | round `retry_wait`, then `complete` without restarting MailOps |
 | 9 | Restart MailOps | checkpoints and gaps persist; the next poll is incremental |
 | 10 | Time the first Sync Baseline of the largest selected folder | completes without 45-second COM timeouts; record item count and duration |
+| 11 | Select Sent Items | System Health and `GET /scope` show `event_fields` = `sent` for Sent Items (`Store.GetDefaultFolder(5)` resolves) |
+
+## Independent review follow-up (P01–P09, 2026-12-11)
+
+| ID | Disposition | Fix | TARGETED regression test |
+|---|---|---|---|
+| P01 SyncCoverage overclaim | Confirmed | A reconciliation resolves a gap only for the span it observed. An unobserved head is carried forward as a new append-only gap. Health separates open gaps from historical ones. | `TestTARGETEDPartialGapCoverageIsNotCertified` |
+| P02 stale concurrent commits | Confirmed | Commit-time version check on removals; observation-time guard on upserts and membership resurrection; rebind re-checked at commit. | `TestTARGETEDReconcileDoesNotCommitStaleObservations` (barriers) |
+| P03 false-success retry | Confirmed | `POST /jobs/{id}/retry` reopens a blocked mail round atomically, refusing superseded scopes and concurrent polls. A blocked round is never reported as success. Retries are audited. | `TestTARGETEDFolderRetriesExhaustedThenOperatorRetry`, `TestTARGETEDAbandonedRoundIsReplacedNotStalled`, `TestTARGETEDOperatorRetryRefusesUnsafeReopen` |
+| P04 evidence provenance | (a) Confirmed and fixed; (b) **owner decision** | (a) The body read is verified against the observation's business digest. (b) Body-only edits: see below. | `TestTARGETEDEvidenceNeverCommitsAgainstStaleObservation` |
+| P05 folder event time | Confirmed | Immutable per-scope, per-folder event field (sent for the source's Sent Items, received otherwise), used everywhere. | `TestTARGETEDFolderSpecificObservationBoundary`, real-script test |
+| P06 COM conflation | Confirmed | Rebind requires the old EntryID to be absent plus a matching `CreationTime`. | `TestTARGETEDCOMCopyIsNotConflatedWithMovedOriginal` (plus the existing move test) |
+| P07 folder stall | Confirmed | Per-folder retry state and backoff. The round waits only when all unfinished folders are backing off. | `TestTARGETEDFolderLocalRetryDoesNotStallHealthyFolder` |
+| P08 reconcile dedup | Confirmed | Dedup matches range, rolling window, folders and trigger. | `TestTARGETEDReconcileDedupRespectsRange` |
+| P09 401 recovery | Confirmed | One controlled refresh-token grant plus one retry; resume on the first tick after re-authentication (a restart). | `TestTARGETEDGraph401TriggersOneControlledRefresh`, `TestTARGETEDReauthResumesFromCheckpointAfterRestart` |
+| CI `TestServeNonLoopback…` | Pre-existing timing fragility, made more likely by M2 | Under CPU contention it fails 18/120 on the branch and 4/120 on pre-M2 `main`. The test now stops `serve` after its listening banner; the security assertions are unchanged. | 0/120 under the same contention |
 
 ## Decisions and known limits (this branch)
 
-- **Body-only edits.** The business fingerprint covers business metadata, not the body. Graph change keys and COM modification times also move on read/unread, so a body-only edit with unchanged metadata does not produce a new Evidence revision.
-- **Event time for window state.** Window state uses the later of received and sent time for every folder, because opaque folder IDs cannot identify Sent Items. Backfill ranges count as inside the window.
-- **Re-authentication.** After a `401`, automatic polling stays paused until the operator signs in again and presses **Sync now** (or calls `POST /intake`). It does not resume by itself.
-- **Abandoned rounds.** A round whose job reaches `needs_attention` (for example after retries are exhausted) is settled as `blocked`/`worker_gave_up` on the next scheduler tick or manual sync. Polling therefore never stalls behind a dead round.
-- **Scheduled reconciliation cadence.** The cadence counts only scheduled full reconciliations. Targeted or manual reconciliations do not postpone it.
-- **Script check on Windows PowerShell 5.1.** `TestTARGETEDRealCOMScriptAgainstMockObjectModel` runs the real script against `testdata/mockcom.ps1`. CI runs it with `powershell.exe` 5.1 on `windows-latest` and with `pwsh` 7 on Linux and macOS. It found and fixed a culture-dependent date-parsing bug.
-
-LIVE (Graph Delta) stays **BLOCKED** until IT approves a delegated `Mail.Read` client. Items that need tenant verification:
-
-- `$select` on attachment listings excludes `contentBytes`.
-- Delta accepts `internetMessageHeaders` in `$select`.
-- `Prefer: odata.maxpagesize` on delta.
+- **Body-only edits (P04b, OWNER DECISION REQUIRED).**
+  - The business fingerprint covers metadata and headers, not body bytes. Neither source exposes a cheap body version: Graph change keys and COM modification times also move on read/unread.
+  - Story 23 (a new revision for genuine content changes) and story 22 (no work for read/unread) cannot both be met exactly without downloading bodies.
+  - Options:
+    1. Accept: body-only edits with unchanged metadata are missed. Received mail is rarely edited.
+    2. Cheap proxies: Graph `bodyPreview` hash and COM `Size`. This catches most edits but can cause some spurious re-fetches.
+    3. Periodic re-download of in-window bodies during reconciliation, comparing normalized-text digests. This is exact but downloads every body daily.
+  - Recommended: option 2.
+- **Graph Sent Items boundary.** Graph delta filters only on `receivedDateTime`. A Sent Items item is stored no earlier than it was sent (received ≥ sent), so the delta baseline is a superset, and the boundary is decided on sent time when the item is persisted. Bodies outside the boundary are never fetched.
+- **Items with no event time in their folder** (for example a draft with no received time in Inbox) are not captured, because they cannot be shown to be inside the boundary.
+- **Abandoned rounds.** A round whose job reaches `needs_attention` is settled as `blocked`, and the scheduler starts a replacement. The operator retry reopens a blocked round only when it is safe.
+- **Re-authentication.** `setup -reauth` needs the instance lock, so it happens across a restart. Automatic polling pauses on a source-wide block only for a block recorded by the running process.
+- **Scheduled reconciliation cadence.** The cadence counts only scheduled full reconciliations.
+- **Script check on Windows PowerShell 5.1.** `TestTARGETEDRealCOMScriptAgainstMockObjectModel` runs the real script against `testdata/mockcom.ps1`. CI uses `powershell.exe` 5.1 on Windows and `pwsh` 7 on Linux and macOS. This check found and fixed a culture-dependent date-parsing bug.

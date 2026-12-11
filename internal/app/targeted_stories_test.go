@@ -2,6 +2,7 @@ package app_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -38,12 +39,7 @@ func (f *faultyInbox) transport(t *testing.T) http.RoundTripper {
 		if req.URL.Path == page+"/delta" || req.URL.Path == page { // delta, or the reconciliation listing
 			var values []string
 			for _, id := range f.order {
-				headers := ""
-				if parent := f.headers[id]; parent != "" {
-					headers = fmt.Sprintf(`,"internetMessageHeaders":[{"name":"In-Reply-To","value":%q}]`, parent)
-				}
-				values = append(values, fmt.Sprintf(`{"id":%q,"changeKey":"%s-v1","subject":"Subject %s","from":{"emailAddress":{"address":"%s@example.invalid"}},"internetMessageId":"<%s@example.invalid>","receivedDateTime":%q,"sentDateTime":%q%s}`,
-					id, id, id, strings.ToLower(id), id, f.itemTime, f.itemTime, headers))
+				values = append(values, f.metadata(id))
 			}
 			if req.URL.Path == page {
 				return reply(200, `{"value":[`+strings.Join(values, ",")+`]}`), nil
@@ -52,12 +48,42 @@ func (f *faultyInbox) transport(t *testing.T) http.RoundTripper {
 		}
 		if id, found := strings.CutPrefix(req.URL.Path, page+"/"); found {
 			if body, ok := f.bodies[id]; ok {
-				return body(id), nil
+				return withMetadata(body(id), f.metadata(id)), nil
 			}
 		}
 		t.Errorf("unexpected Graph endpoint %s", req.URL.Path)
 		return reply(404, `{}`), nil
 	})
+}
+
+// metadata is the item's business metadata, which Graph also returns with a
+// body read when those fields are selected.
+func (f *faultyInbox) metadata(id string) string {
+	headers := ""
+	if parent := f.headers[id]; parent != "" {
+		headers = fmt.Sprintf(`,"internetMessageHeaders":[{"name":"In-Reply-To","value":%q}]`, parent)
+	}
+	return fmt.Sprintf(`{"id":%q,"changeKey":"%s-v1","subject":"Subject %s","from":{"emailAddress":{"address":"%s@example.invalid"}},"internetMessageId":"<%s@example.invalid>","receivedDateTime":%q,"sentDateTime":%q%s}`,
+		id, id, id, strings.ToLower(id), id, f.itemTime, f.itemTime, headers)
+}
+
+// withMetadata merges metadata fields into a successful JSON body response.
+func withMetadata(res *http.Response, metadata string) *http.Response {
+	if res.StatusCode != 200 {
+		return res
+	}
+	raw, _ := io.ReadAll(res.Body)
+	var body, meta map[string]any
+	if json.Unmarshal(raw, &body) != nil || json.Unmarshal([]byte(metadata), &meta) != nil {
+		return reply(200, string(raw))
+	}
+	for k, v := range meta {
+		if _, ok := body[k]; !ok {
+			body[k] = v
+		}
+	}
+	merged, _ := json.Marshal(body)
+	return reply(200, string(merged))
 }
 
 func reply(status int, raw string) *http.Response {

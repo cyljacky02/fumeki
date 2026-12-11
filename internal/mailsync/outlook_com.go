@@ -144,6 +144,13 @@ type outlookBodyResponse struct {
 	References       string              `json:"references,omitempty"`
 	TransportHeaders string              `json:"transport_headers,omitempty"`
 	Attachments      []outlookAttachment `json:"attachments,omitempty"`
+	// Business metadata as of the body read, for the stale-observation check.
+	Subject           string `json:"subject,omitempty"`
+	Sender            string `json:"sender,omitempty"`
+	InternetMessageID string `json:"internet_message_id,omitempty"`
+	SentAt            string `json:"sent_at,omitempty"`
+	ReceivedAt        string `json:"received_at,omitempty"`
+	IsDraft           bool   `json:"is_draft,omitempty"`
 }
 
 func NewOutlookCOM(storeID string) *OutlookCOM {
@@ -307,15 +314,21 @@ func (o *OutlookCOM) messageBody(ctx context.Context, expected Mailbox, folder, 
 	if contentType != "html" && contentType != "text" {
 		contentType = "text"
 	}
-	_, headers := mergeCorrelationHeaders("", resp.InReplyTo, resp.References, resp.TransportHeaders)
+	msgID, headers := mergeCorrelationHeaders(resp.InternetMessageID, resp.InReplyTo, resp.References, resp.TransportHeaders)
 	msg := graphMessage{
-		ID:             resp.ID,
-		ChangeKey:      resp.ChangeKey,
-		ParentFolderID: resp.FolderID,
-		Headers:        headers,
-		HasAttachments: len(attachments) > 0,
-		Attachments:    attachments,
+		ID:                resp.ID,
+		ChangeKey:         resp.ChangeKey,
+		ParentFolderID:    resp.FolderID,
+		Subject:           resp.Subject,
+		InternetMessageID: msgID,
+		Sent:              resp.SentAt,
+		Received:          resp.ReceivedAt,
+		IsDraft:           resp.IsDraft,
+		Headers:           headers,
+		HasAttachments:    len(attachments) > 0,
+		Attachments:       attachments,
 	}
+	msg.From.Email.Address = resp.Sender
 	msg.Body = &struct {
 		ContentType string `json:"contentType"`
 		Content     string `json:"content"`

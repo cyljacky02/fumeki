@@ -305,7 +305,8 @@ func (f *FakeOutlook) Exec(_ context.Context, raw []byte) ([]byte, error) {
 			atts = append(atts, map[string]any{"index": i + 1, "name": a.Name, "content_type": a.ContentType, "size": len(a.Data), "is_inline": a.Inline})
 		}
 		return json.Marshal(map[string]any{"ok": true, "id": it.ID, "folder_id": it.Folder, "change_key": it.ChangeKey, "content_type": kind, "content": it.Body,
-			"in_reply_to": it.InReplyTo, "transport_headers": it.TransportHeaders, "attachments": atts})
+			"in_reply_to": it.InReplyTo, "transport_headers": it.TransportHeaders, "attachments": atts,
+			"subject": it.Subject, "sender": it.Sender, "internet_message_id": it.MessageID, "sent_at": utc(it.Sent), "received_at": utc(it.Received), "is_draft": it.Draft})
 	case "attachment":
 		f.Calls["attachment_bytes"]++
 		it := f.find(req.ItemID)

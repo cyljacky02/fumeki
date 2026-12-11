@@ -29,16 +29,17 @@ type Item struct {
 	InternetMessageID string    `json:"-"`
 	immutableID       string
 	changeKey         string
+	businessDigest    string
 }
 
-const itemSelect = `SELECT m.id,m.tenant_id,m.mailbox_id,m.immutable_id,m.change_key,m.fingerprint,m.subject,m.sender,m.internet_message_id,m.web_link,m.sent_at,m.received_at,m.candidate,m.reason,m.has_attachments,
+const itemSelect = `SELECT m.id,m.tenant_id,m.mailbox_id,m.immutable_id,m.change_key,m.fingerprint,m.subject,m.sender,m.internet_message_id,m.web_link,m.sent_at,m.received_at,m.candidate,m.reason,m.has_attachments,m.business_digest,
   (SELECT json_group_array(f.folder_id) FROM (SELECT folder_id FROM mail_folder_memberships WHERE item_id=m.id AND removed_at='' ORDER BY folder_id) f),
   (SELECT json_group_array(f.folder_id) FROM (SELECT folder_id FROM mail_folder_memberships WHERE item_id=m.id AND removed_at<>'' ORDER BY folder_id) f) FROM mailbox_items m`
 
 func scanItem(row rowScanner) (Item, error) {
 	var m Item
 	var sent, received, folders, removed string
-	err := row.Scan(&m.ID, &m.Mailbox.TenantID, &m.Mailbox.ID, &m.immutableID, &m.changeKey, &m.Fingerprint, &m.Subject, &m.Sender, &m.InternetMessageID, &m.WebLink, &sent, &received, &m.Candidate, &m.Reason, &m.HasAttachments, &folders, &removed)
+	err := row.Scan(&m.ID, &m.Mailbox.TenantID, &m.Mailbox.ID, &m.immutableID, &m.changeKey, &m.Fingerprint, &m.Subject, &m.Sender, &m.InternetMessageID, &m.WebLink, &sent, &received, &m.Candidate, &m.Reason, &m.HasAttachments, &m.businessDigest, &folders, &removed)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Item{}, ErrNotFound
 	}
@@ -328,7 +329,15 @@ func (s *Service) FetchBody(ctx context.Context, actor access.Actor, id, fingerp
 		return Body{}, err
 	}
 	// A different change key alone (for example a read/unread toggle) is not
-	// a business change: the business fingerprint was checked above.
+	// a business change. A different business digest is: the body would be
+	// attributed to an observation it does not belong to (P04).
+	sender := msg.From.Email.Address
+	if sender == "" {
+		sender = msg.Sender.Email.Address
+	}
+	if item.businessDigest != "" && businessDigest(msg, sender) != item.businessDigest {
+		return Body{}, ErrStaleItem
+	}
 	var selected []Header
 	for _, h := range msg.Headers {
 		switch strings.ToLower(h.Name) {

@@ -152,7 +152,9 @@ func (g *Graph) messages(ctx context.Context, mailbox Mailbox, folder, eventFiel
 func (g *Graph) messageBody(ctx context.Context, mailbox Mailbox, folder, id string) (graphMessage, error) {
 	var msg graphMessage
 	path := foldersPath + "/" + escapeGraphID(folder) + "/messages/" + escapeGraphID(id)
-	target := graphURL(path, url.Values{"$select": {"id,changeKey,parentFolderId,internetMessageHeaders,body,hasAttachments"}})
+	// The business metadata is read with the body, so the caller can verify
+	// that the body belongs to the observation it was asked for.
+	target := graphURL(path, url.Values{"$select": {metadataFields + ",parentFolderId,body"}})
 	if err := g.get(ctx, target, mailbox, &msg); err != nil {
 		return graphMessage{}, err
 	}

@@ -384,6 +384,12 @@ try {
         references        = SafeMapiStr $item 'http://schemas.microsoft.com/mapi/proptag/0x1039001F'
         transport_headers = SafeMapiStr $item 'http://schemas.microsoft.com/mapi/proptag/0x007D001F'
         attachments       = @(AttachmentList $item)
+        subject             = [string]$item.Subject
+        sender              = SafeSender $item
+        internet_message_id = SafeMapiStr $item 'http://schemas.microsoft.com/mapi/proptag/0x1035001F'
+        sent_at             = SafeUtc $item.SentOn
+        received_at         = SafeUtc $item.ReceivedTime
+        is_draft            = SafeIsDraft $item
       })
     }
     default {

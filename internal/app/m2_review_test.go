@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cyljacky02/fumeki/internal/access"
 	"github.com/cyljacky02/fumeki/internal/evidence"
 	"github.com/cyljacky02/fumeki/internal/mailsync"
 	"github.com/cyljacky02/fumeki/internal/mailsync/mailsynctest"
@@ -312,5 +313,55 @@ func TestTARGETEDReauthResumesFromCheckpointAfterRestart(t *testing.T) {
 	}
 	if c, gen, _ := h.checkpoint("inbox"); gen != generation || c == cursor {
 		t.Fatalf("resume did not continue from the checkpoint (gen %d->%d)", generation, gen)
+	}
+}
+
+// TARGETED (P04 a, stories 22-24): evidence is never committed against a
+// stale business observation. A business change upstream between the
+// metadata commit and the body fetch is rejected (no revision under the old
+// fingerprint); the next poll's new fingerprint then yields the revision. A
+// metadata-only change (read/unread) does not block evidence.
+func TestTARGETEDEvidenceNeverCommitsAgainstStaleObservation(t *testing.T) {
+	h, g := graphHarness(t)
+	it := g.Add(graphMail("A", "inbox", h.clock.Now().Add(-time.Hour)))
+	g.Add(graphMail("B", "inbox", h.clock.Now().Add(-time.Hour)))
+	h.setScope(7, "inbox")
+	if _, err := h.runRound(h.tick().Poll.ID); err != nil {
+		t.Fatal(err)
+	}
+	item := func(id string) mailsync.Item {
+		d, err := h.app.Mail.Item(t.Context(), access.Operator(), h.itemID(id))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	// Metadata-only change before the fetch: evidence proceeds.
+	g.Touch("B")
+	b := item("B")
+	if _, err := h.app.Evidence.Process(t.Context(), access.System(), evidence.Input{ItemID: b.ID, Fingerprint: b.Fingerprint}); err != nil {
+		t.Fatalf("read/unread change blocked evidence: %v", err)
+	}
+	// Business change before the fetch: no revision under the old fingerprint.
+	a := item("A")
+	it.Subject, it.Body = "Edited subject", "edited body"
+	g.Touch("A")
+	if _, err := h.app.Evidence.Process(t.Context(), access.System(), evidence.Input{ItemID: a.ID, Fingerprint: a.Fingerprint}); !errors.Is(err, evidence.ErrStale) {
+		t.Fatalf("stale observation = %v, want ErrStale", err)
+	}
+	if n := h.count(`SELECT count(*) FROM evidence_revisions WHERE item_id=?`, a.ID); n != 0 {
+		t.Fatalf("%d revision(s) committed against a stale observation", n)
+	}
+	h.clock.Advance(5 * time.Minute)
+	if _, err := h.runRound(h.tick().Poll.ID); err != nil {
+		t.Fatal(err)
+	}
+	fresh := item("A")
+	if fresh.Fingerprint == a.Fingerprint {
+		t.Fatal("business change did not change the fingerprint")
+	}
+	d, err := h.app.Evidence.Process(t.Context(), access.System(), evidence.Input{ItemID: fresh.ID, Fingerprint: fresh.Fingerprint})
+	if err != nil || d.Revision == nil || *d.Revision.Subject != "Edited subject" || !strings.Contains(d.Revision.BodyText, "edited body") {
+		t.Fatalf("revision after the change = %+v, %v", d.Revision, err)
 	}
 }

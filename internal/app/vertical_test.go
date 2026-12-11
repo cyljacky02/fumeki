@@ -37,7 +37,7 @@ func TestScopedMailCaseRestart(t *testing.T) {
 		case "/v1.0/me/mailFolders/inbox/messages/delta", "/v1.0/me/mailFolders/inbox/messages": // delta, or the reconciliation listing
 			raw = fmt.Sprintf(`{"value":[{"id":"Parent","changeKey":"p1","subject":"Settle order","from":{"emailAddress":{"address":"requester@example.invalid"}},"internetMessageId":"<parent@example.invalid>","receivedDateTime":%q,"sentDateTime":%q},{"id":"Reply","changeKey":"r1","subject":"Order update","internetMessageHeaders":[{"name":"In-Reply-To","value":"<parent@example.invalid>"}],"from":{"emailAddress":{"address":"responder@example.invalid"}},"internetMessageId":"<reply@example.invalid>","receivedDateTime":%q,"sentDateTime":%q}],"@odata.deltaLink":"https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=t1"}`, itemTime, itemTime, itemTime, itemTime)
 		case "/v1.0/me/mailFolders/inbox/messages/Parent":
-			raw = `{"id":"Parent","changeKey":"p1","body":{"contentType":"html","content":"<p>Please settle order</p><img src='https://tracker.invalid/pixel' />"}}`
+			raw = fmt.Sprintf(`{"id":"Parent","changeKey":"p1","subject":"Settle order","from":{"emailAddress":{"address":"requester@example.invalid"}},"internetMessageId":"<parent@example.invalid>","receivedDateTime":%q,"sentDateTime":%q,"body":{"contentType":"html","content":"<p>Please settle order</p><img src='https://tracker.invalid/pixel' />"}}`, itemTime, itemTime)
 		case "/v1.0/me/mailFolders/inbox/messages/Reply":
 			return &http.Response{StatusCode: 403, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{}`))}, nil
 		default:

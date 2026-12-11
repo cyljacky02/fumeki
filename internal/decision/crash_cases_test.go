@@ -46,7 +46,7 @@ func oneMessageGraph(t *testing.T) *mailsync.Graph {
 		case "/v1.0/me/mailFolders/inbox/messages/delta":
 			raw = fmt.Sprintf(`{"value":[{"id":"Origin","changeKey":"v1","subject":"Settle order","from":{"emailAddress":{"address":"requester@example.invalid"}},"internetMessageId":"<origin@example.invalid>","receivedDateTime":%q,"sentDateTime":%q}],"@odata.deltaLink":"https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=t1"}`, at, at)
 		case "/v1.0/me/mailFolders/inbox/messages/Origin":
-			raw = `{"id":"Origin","changeKey":"v1","body":{"contentType":"text","content":"Please settle order 42"}}`
+			raw = fmt.Sprintf(`{"id":"Origin","changeKey":"v1","subject":"Settle order","from":{"emailAddress":{"address":"requester@example.invalid"}},"internetMessageId":"<origin@example.invalid>","receivedDateTime":%q,"sentDateTime":%q,"body":{"contentType":"text","content":"Please settle order 42"}}`, at, at)
 		default:
 			t.Errorf("unexpected Graph endpoint %s", req.URL.Path)
 			return &http.Response{StatusCode: 404, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{}`))}, nil

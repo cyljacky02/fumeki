@@ -62,14 +62,17 @@ func (g *graphFixture) RoundTrip(r *http.Request) (*http.Response, error) {
 			g.t.Fatal("body request missed selected folder or headers")
 		}
 		body := "<p>work evidence</p><img src='https://tracker.invalid/pixel'><script>run()</script><a href='javascript:run()'>text</a>"
-		var headers []mailsync.Header
-		switch parts[6] {
-		case "Reply":
-			headers = []mailsync.Header{{Name: "In-Reply-To", Value: "<origin@TARGETED.invalid>"}}
-		case "Collision":
+		if parts[6] == "Collision" {
 			body = "<p>different message</p>"
 		}
-		value = map[string]any{"id": parts[6], "changeKey": "v1", "parentFolderId": "Inbox", "body": map[string]string{"contentType": "html", "content": body}, "internetMessageHeaders": headers}
+		// Graph returns the same selected metadata with the body.
+		msg := g.metadata(parts[6], map[string]string{"Reply": "<reply@targeted.invalid>"}[parts[6]])
+		if parts[6] != "Reply" {
+			msg = g.metadata(parts[6], "<origin@targeted.invalid>")
+		}
+		msg["parentFolderId"] = "Inbox"
+		msg["body"] = map[string]string{"contentType": "html", "content": body}
+		value = msg
 	}
 	encoded, err := json.Marshal(value)
 	if err != nil {
@@ -79,7 +82,11 @@ func (g *graphFixture) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 func (g *graphFixture) metadata(id, messageID string) map[string]any {
-	return map[string]any{"id": id, "changeKey": "v1", "internetMessageId": messageID, "subject": "targeted test", "from": map[string]any{"emailAddress": map[string]string{"address": "tester@targeted.invalid"}}, "sentDateTime": g.mailDate.Format(time.RFC3339Nano), "receivedDateTime": g.mailDate.Format(time.RFC3339Nano)}
+	m := map[string]any{"id": id, "changeKey": "v1", "internetMessageId": messageID, "subject": "targeted test", "from": map[string]any{"emailAddress": map[string]string{"address": "tester@targeted.invalid"}}, "sentDateTime": g.mailDate.Format(time.RFC3339Nano), "receivedDateTime": g.mailDate.Format(time.RFC3339Nano)}
+	if id == "Reply" {
+		m["internetMessageHeaders"] = []mailsync.Header{{Name: "In-Reply-To", Value: "<origin@TARGETED.invalid>"}}
+	}
+	return m
 }
 
 func TestTARGETEDPageAtomicityEvidenceAndScope(t *testing.T) {

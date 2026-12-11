@@ -307,7 +307,11 @@ func (s *Service) FetchBody(ctx context.Context, actor access.Actor, id, fingerp
 	if !item.Candidate {
 		return Body{}, ErrOutOfScope
 	}
-	m, err := s.graph.mailbox(ctx)
+	src, err := s.activeSource()
+	if err != nil {
+		return Body{}, err
+	}
+	m, err := src.mailbox(ctx)
 	if err != nil {
 		return Body{}, err
 	}
@@ -316,7 +320,7 @@ func (s *Service) FetchBody(ctx context.Context, actor access.Actor, id, fingerp
 	}
 	var msg graphMessage
 	for _, folder := range observedFolders(item, scope) {
-		msg, err = s.graph.messageBody(ctx, m, folder, item.immutableID)
+		msg, err = src.messageBody(ctx, m, folder, item.immutableID)
 		if err == nil {
 			break
 		}

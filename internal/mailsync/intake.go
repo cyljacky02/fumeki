@@ -195,16 +195,19 @@ func (s *Service) runPage(ctx context.Context, r Round) (bool, error) {
 	if pages >= 1000 {
 		return false, s.pageFailure(ctx, r.ID, &Failure{Kind: FailureInvalid})
 	}
-	// DeviceAuth binds this request's bearer to scope.mailbox. The check also
-	// covers alternate token sources implementing only MailboxSource.
-	m, err := s.graph.mailbox(ctx)
+	src, err := s.activeSource()
+	if err != nil {
+		return false, s.pageFailure(ctx, r.ID, err)
+	}
+	// MailSource binds requests to scope.mailbox (DeviceAuth bearer or pinned Outlook Store).
+	m, err := src.mailbox(ctx)
 	if err != nil {
 		return false, s.pageFailure(ctx, r.ID, err)
 	}
 	if scope.mailbox != m {
 		return false, s.pageFailure(ctx, r.ID, ErrMailboxChanged)
 	}
-	messages, continuation, err := s.graph.messages(ctx, m, folder, r.WindowStart, r.WindowEnd, next)
+	messages, continuation, err := src.messages(ctx, m, folder, r.WindowStart, r.WindowEnd, next)
 	if err != nil {
 		return false, s.pageFailure(ctx, r.ID, err)
 	}

@@ -98,3 +98,25 @@ func TestServeNonLoopbackRequiresLoginKeyFileOrExplicitPrintFlag(t *testing.T) {
 		t.Fatalf("sqlite missing after serve: %v", err)
 	}
 }
+
+func TestDoctorReportsOutlookCOMSourceWhenConfigured(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	db, err := store.Open(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeConfig(db, Config{Source: "outlook-com", OutlookStoreID: "00000000STORE01"}); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := run(context.Background(), []string{"doctor", "-data-dir", dir}, strings.NewReader(""), &out); err != nil {
+		t.Fatalf("doctor with outlook-com config failed: %v", err)
+	}
+	if !strings.Contains(out.String(), `"source": "outlook-com"`) || !strings.Contains(out.String(), `"credential_store": "outlook-classic-session"`) {
+		t.Fatalf("doctor JSON missing outlook-com metadata:\n%s", out.String())
+	}
+}

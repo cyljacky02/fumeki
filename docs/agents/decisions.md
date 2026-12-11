@@ -79,3 +79,21 @@ Source: owner requirement stated 2026-12-09 (captured in the cross-platform arch
 - **Reopen if:**
   - a target platform is formally dropped or a new target platform is added; or
   - organisational hosting standards constrain the supported runtime (e.g., managed cloud only or mandatory container-only deployment).
+
+## 2026-12-11 — Windows Classic Outlook COM read-only mail source for Local POC (complements Graph)
+
+Source: owner live verification and approval on 2026-12-11, following `research/outlook-without-custom-entra-app.md` (`24adb31`).
+
+- **Live observations (non-sensitive):**
+  - `Connect-MgGraph -Scopes 'Mail.Read'` (Microsoft Graph Command Line Tools) was **BLOCKED** by tenant Admin Consent ("Need admin approval"). Candidate B (PowerShell Graph SDK adapter) is therefore not built, and no client ID spoofing or token scraping is used.
+  - Windows Classic Outlook COM read-only spike **PASSED** without triggering Object Model Guard: 1 Store / 1 Account, `BodyReadOk=True` and `SenderReadOk=True` in both Inbox and Sent Items, `HasMsgId=True` and `HasHeaders=True` in both Inbox and Sent Items, and `HasInReplyTo`/`HasReferences` present in Inbox.
+- **Decision:**
+  - Add a Windows-only, strictly read-only **Classic Outlook COM** adapter behind a narrow `mailsync.MailSource` seam (`mailops setup -source outlook-com`), coexisting with the existing Graph OAuth/`net/http` adapter (`-source graph`, ADR 0005).
+  - Do **not** remove or weaken the Graph adapter; Linux, containers, and future IT-approved Graph deployments continue to use Graph.
+  - Do **not** introduce Power Automate cloud infrastructure in M1.
+  - **Acceptance honesty:** Evidence collected through Classic Outlook COM is recorded as **Local Classic Outlook POC**; original Spec #2 Live Graph acceptance remains **BLOCKED** until an IT-approved `Mail.Read` Graph app is available.
+- **Scope:** M1+ Windows local POC/MVP runtime (`internal/mailsync`, `internal/app`, `cmd/mailops`, `ui/src/setup.tsx`).
+- **Reopen if:**
+  - IT approves a delegated `Mail.Read` Entra public client app (making Graph usable on Windows too); or
+  - Classic Outlook is retired/disabled in favour of New Outlook for Windows (which does not support OOM/COM); or
+  - organisational policy restricts desktop COM automation.

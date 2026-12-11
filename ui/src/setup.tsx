@@ -53,8 +53,8 @@ export function Setup({ csrf }: { csrf: string }) {
   return <>
     <PageHeading eyebrow="Local workspace" title="Setup & Doctor" description="Connect your Outlook mailbox, define what MailOps can observe, and check the runtime before analysis." />
     <div className="grid setup-grid">
-      <Card title="Graph sign-in">
-        <p>Stop the server, then run <code>mailops setup -tenant &lt;tenant-id&gt; -client-id &lt;app-id&gt;</code> with your authorized app ID. Follow the Microsoft prompt for delegated read-only access. Start MailOps again and refresh the connection.</p>
+      <Card title="Outlook connection">
+        <p>Stop the server, then run <code>mailops setup -tenant &lt;tenant-id&gt; -client-id &lt;app-id&gt;</code> for delegated read-only Graph sign-in, or <code>mailops setup -source outlook-com</code> on Windows with Classic Outlook desktop open. Start MailOps again and refresh the connection.</p>
         <button className="secondary" type="button" onClick={() => { doctor.reload(); folders.reload(); current.reload() }}>Refresh connection</button>
       </Card>
       <Card title="System Registry">

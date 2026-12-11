@@ -31,16 +31,33 @@ type EnqueueFunc func(ctx context.Context, tx *sql.Tx, itemID, fingerprint, excl
 
 type EnqueueIntakeFunc func(ctx context.Context, tx *sql.Tx, roundID string) error
 
+// MailSource abstracts the read-only mail backend (Graph over net/http or
+// Windows Classic Outlook COM). Implementations must enforce read-only access
+// and bind requests to a single verified mailbox identity.
+type MailSource interface {
+	mailbox(ctx context.Context) (Mailbox, error)
+	folders(ctx context.Context, mailbox Mailbox) ([]Folder, error)
+	messages(ctx context.Context, mailbox Mailbox, folder string, start, end time.Time, next string) ([]graphMessage, string, error)
+	messageBody(ctx context.Context, mailbox Mailbox, folder, id string) (graphMessage, error)
+}
+
 type Service struct {
 	db       *store.DB
-	graph    *Graph
+	source   MailSource
 	enqueue  EnqueueFunc
 	intakeMu sync.Mutex
 	scopeMu  sync.RWMutex
 }
 
-func New(db *store.DB, graph *Graph, enqueue EnqueueFunc) *Service {
-	return &Service{db: db, graph: graph, enqueue: enqueue}
+func New(db *store.DB, source MailSource, enqueue EnqueueFunc) *Service {
+	return &Service{db: db, source: source, enqueue: enqueue}
+}
+
+func (s *Service) activeSource() (MailSource, error) {
+	if s.source == nil {
+		return nil, &Failure{Kind: FailureNotConfigured}
+	}
+	return s.source, nil
 }
 
 type ScopeInput struct {
@@ -77,14 +94,18 @@ func (s *Service) Folders(ctx context.Context, actor access.Actor) ([]Folder, er
 	}
 	s.scopeMu.RLock()
 	defer s.scopeMu.RUnlock()
-	m, err := s.graph.mailbox(ctx)
+	src, err := s.activeSource()
+	if err != nil {
+		return nil, err
+	}
+	m, err := src.mailbox(ctx)
 	if err != nil {
 		return nil, err
 	}
 	if err := verifyBinding(ctx, s.db.Read, m); err != nil {
 		return nil, err
 	}
-	return s.graph.folders(ctx, m)
+	return src.folders(ctx, m)
 }
 
 // Login preserves the data directory's mailbox binding before saving new credentials.
@@ -103,7 +124,11 @@ func (s *Service) CheckMailbox(ctx context.Context, actor access.Actor) error {
 	if err := s.check(ctx, actor, "read", "mail-scope", false); err != nil {
 		return err
 	}
-	m, err := s.graph.mailbox(ctx)
+	src, err := s.activeSource()
+	if err != nil {
+		return err
+	}
+	m, err := src.mailbox(ctx)
 	if err != nil {
 		return err
 	}
@@ -146,7 +171,11 @@ func (s *Service) SetScope(ctx context.Context, actor access.Actor, in ScopeInpu
 			seen[id] = true
 		}
 	}
-	m, err := s.graph.mailbox(ctx)
+	src, err := s.activeSource()
+	if err != nil {
+		return Scope{}, err
+	}
+	m, err := src.mailbox(ctx)
 	if err != nil {
 		return Scope{}, err
 	}

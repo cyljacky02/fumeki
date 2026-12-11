@@ -33,10 +33,12 @@ import (
 var version string
 
 type Config struct {
-	Tenant    string `json:"tenant"`
-	ClientID  string `json:"client_id"`
-	CodexPath string `json:"codex_path"`
-	CodexHome string `json:"codex_home"`
+	Source         string `json:"source,omitempty"`
+	Tenant         string `json:"tenant,omitempty"`
+	ClientID       string `json:"client_id,omitempty"`
+	OutlookStoreID string `json:"outlook_store_id,omitempty"`
+	CodexPath      string `json:"codex_path,omitempty"`
+	CodexHome      string `json:"codex_home,omitempty"`
 }
 
 func main() {
@@ -60,7 +62,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	fs.SetOutput(out)
 	directory := fs.String("data-dir", "", "protected local data directory (default: MAILOPS_DATA_DIR or OS local app dir)")
 	credKeyFile := fs.String("credential-key-file", os.Getenv("MAILOPS_CREDENTIAL_KEY_FILE"), "external private 32-byte key file for sealing Graph credentials (Linux/containers/override)")
-	var tenant, client, registryPath, codexPath, codexHome *string
+	var source, tenant, client, registryPath, codexPath, codexHome *string
 	var reauth, preflight, printLoginKey *bool
 	var port *int
 	var listenAddr, publicOrigin, loginKeyFile, keyOut *string
@@ -72,6 +74,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		loginKeyFile = fs.String("login-key-file", os.Getenv("MAILOPS_LOGIN_KEY_FILE"), "external private file holding the web operator sign-in key")
 		printLoginKey = fs.Bool("print-login-key", false, "explicitly allow printing an ephemeral sign-in key to stdout on a non-loopback listener")
 	case "setup":
+		source = fs.String("source", "", "mail source: graph (default) or outlook-com (Windows Classic Outlook desktop read-only COM)")
 		tenant = fs.String("tenant", "", "authorized Entra tenant ID (or organizations)")
 		client = fs.String("client-id", "", "tenant-approved Entra public application client ID")
 		registryPath = fs.String("registry", "", "System Registry JSON file")
@@ -113,44 +116,77 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	secrets := mailsync.ResolveSecretStore(db, *credKeyFile)
 	if args[0] == "setup" {
 		current := bufio.NewReader(in)
-		cfg.Tenant, err = prompt(current, out, "Tenant ID", first(*tenant, cfg.Tenant), *tenant != "")
-		if err != nil {
-			return err
-		}
-		cfg.ClientID, err = prompt(current, out, "Authorized public Graph client ID", first(*client, cfg.ClientID), *client != "")
-		if err != nil {
-			return err
-		}
 		if *codexPath != "" {
 			cfg.CodexPath = *codexPath
 		}
 		if *codexHome != "" {
 			cfg.CodexHome = *codexHome
 		}
-		auth, err := mailsync.NewDeviceAuth(cfg.Tenant, cfg.ClientID, secrets)
-		if err != nil {
-			return err
+		selectedSource := strings.ToLower(strings.TrimSpace(first(*source, cfg.Source)))
+		if selectedSource == "" {
+			selectedSource = "graph"
 		}
-		if err := writeConfig(db, cfg); err != nil {
-			return err
+		switch selectedSource {
+		case "outlook-com":
+			storeID, err := chooseOutlookStore(ctx, current, out, cfg.OutlookStoreID)
+			if err != nil {
+				return err
+			}
+			cfg.Source = "outlook-com"
+			cfg.OutlookStoreID = storeID
+			cfg.Tenant, cfg.ClientID = "", ""
+			if err := writeConfig(db, cfg); err != nil {
+				return err
+			}
+			outlook := mailsync.NewOutlookCOM(cfg.OutlookStoreID)
+			a := app.New(db, outlook, nil, cfg.runner(db.Dir), buildVersion())
+			a.OutlookCOM = outlook
+			return setupOutlookCOM(ctx, current, out, a, *registryPath)
+		case "graph":
+			cfg.Source = "graph"
+			cfg.OutlookStoreID = ""
+			cfg.Tenant, err = prompt(current, out, "Tenant ID", first(*tenant, cfg.Tenant), *tenant != "")
+			if err != nil {
+				return err
+			}
+			cfg.ClientID, err = prompt(current, out, "Authorized public Graph client ID", first(*client, cfg.ClientID), *client != "")
+			if err != nil {
+				return err
+			}
+			auth, err := mailsync.NewDeviceAuth(cfg.Tenant, cfg.ClientID, secrets)
+			if err != nil {
+				return err
+			}
+			if err := writeConfig(db, cfg); err != nil {
+				return err
+			}
+			a := app.New(db, mailsync.NewGraph(auth, nil), auth, cfg.runner(db.Dir), buildVersion())
+			a.GraphSecrets = secrets
+			return setup(ctx, current, out, a, *registryPath, *reauth)
+		default:
+			return errors.New("unsupported -source (use graph or outlook-com)")
 		}
-		a := app.New(db, mailsync.NewGraph(auth, nil), auth, cfg.runner(db.Dir), buildVersion())
+	}
+	var a *app.App
+	if strings.EqualFold(cfg.Source, "outlook-com") {
+		outlook := mailsync.NewOutlookCOM(cfg.OutlookStoreID)
+		a = app.New(db, outlook, nil, cfg.runner(db.Dir), buildVersion())
+		a.OutlookCOM = outlook
+	} else {
+		var auth *mailsync.DeviceAuth
+		if cfg.ClientID != "" {
+			auth, err = mailsync.NewDeviceAuth(cfg.Tenant, cfg.ClientID, secrets)
+			if err != nil {
+				return err
+			}
+		}
+		var tokens mailsync.TokenSource
+		if auth != nil {
+			tokens = auth
+		}
+		a = app.New(db, mailsync.NewGraph(tokens, nil), auth, cfg.runner(db.Dir), buildVersion())
 		a.GraphSecrets = secrets
-		return setup(ctx, current, out, a, *registryPath, *reauth)
 	}
-	var auth *mailsync.DeviceAuth
-	if cfg.ClientID != "" {
-		auth, err = mailsync.NewDeviceAuth(cfg.Tenant, cfg.ClientID, secrets)
-		if err != nil {
-			return err
-		}
-	}
-	var tokens mailsync.TokenSource
-	if auth != nil {
-		tokens = auth
-	}
-	a := app.New(db, mailsync.NewGraph(tokens, nil), auth, cfg.runner(db.Dir), buildVersion())
-	a.GraphSecrets = secrets
 	if args[0] == "doctor" {
 		if err := doctor(ctx, out, a); err != nil || !*preflight {
 			return err
@@ -300,6 +336,66 @@ func doctor(ctx context.Context, out io.Writer, a *app.App) error {
 	enc := json.NewEncoder(out)
 	enc.SetIndent("", "  ")
 	return enc.Encode(p)
+}
+
+func chooseOutlookStore(ctx context.Context, in *bufio.Reader, out io.Writer, existing string) (string, error) {
+	stores, err := mailsync.ListOutlookStores(ctx)
+	if err != nil {
+		return "", err
+	}
+	if len(stores) == 0 {
+		return "", errors.New("Classic Outlook exposed no readable mail stores")
+	}
+	if len(stores) == 1 {
+		fmt.Fprintf(out, "Using Classic Outlook store: %s\n", stores[0].DisplayName)
+		return stores[0].StoreID, nil
+	}
+	defaultChoice := "1"
+	for i, st := range stores {
+		fmt.Fprintf(out, "%d. %s\n", i+1, st.DisplayName)
+		if existing != "" && strings.EqualFold(st.StoreID, existing) {
+			defaultChoice = strconv.Itoa(i + 1)
+		}
+	}
+	choice, err := prompt(in, out, "Choose Classic Outlook store number to pin", defaultChoice, false)
+	if err != nil {
+		return "", err
+	}
+	pos, err := strconv.Atoi(strings.TrimSpace(choice))
+	if err != nil || pos < 1 || pos > len(stores) {
+		return "", errors.New("invalid Classic Outlook store number")
+	}
+	return stores[pos-1].StoreID, nil
+}
+
+func setupOutlookCOM(ctx context.Context, in *bufio.Reader, out io.Writer, a *app.App, registryPath string) error {
+	actor := access.Operator()
+	var errs []error
+	if err := a.Mail.CheckMailbox(ctx, actor); err != nil {
+		fmt.Fprintf(out, "Classic Outlook BLOCKED. %s\n", err)
+		errs = append(errs, err)
+	}
+	if len(errs) == 0 {
+		if err := chooseScope(ctx, in, out, a, actor); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if registryPath == "" {
+		var err error
+		registryPath, err = prompt(in, out, "System Registry JSON file (Enter to import later in the UI)", "", false)
+		if err != nil && !errors.Is(err, io.EOF) {
+			errs = append(errs, err)
+		}
+	}
+	if registryPath != "" {
+		if err := importRegistry(ctx, out, a, actor, registryPath); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if err := doctor(ctx, out, a); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
 }
 
 func setup(ctx context.Context, in *bufio.Reader, out io.Writer, a *app.App, registryPath string, reauth bool) error {

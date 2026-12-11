@@ -32,6 +32,7 @@ type App struct {
 	DB           *store.DB
 	GraphAuth    *mailsync.DeviceAuth
 	GraphSecrets mailsync.SecretStore
+	OutlookCOM   *mailsync.OutlookCOM
 	Mail         *mailsync.Service
 	Evidence     *evidence.Service
 	Decision     *decision.Service
@@ -39,9 +40,9 @@ type App struct {
 	Build        string
 }
 
-func New(db *store.DB, graph *mailsync.Graph, auth *mailsync.DeviceAuth, runner decision.RunnerConfig, build string) *App {
+func New(db *store.DB, mailSource mailsync.MailSource, auth *mailsync.DeviceAuth, runner decision.RunnerConfig, build string) *App {
 	app := &App{DB: db, GraphAuth: auth, Build: build}
-	app.Mail = mailsync.New(db, graph, func(ctx context.Context, tx *sql.Tx, itemID, fingerprint, exclusion string, headers []mailsync.Header) error {
+	app.Mail = mailsync.New(db, mailSource, func(ctx context.Context, tx *sql.Tx, itemID, fingerprint, exclusion string, headers []mailsync.Header) error {
 		if err := evidence.RecordObservationTx(ctx, tx, itemID, fingerprint, headers); err != nil {
 			return err
 		}
@@ -334,6 +335,7 @@ type Manifest struct {
 
 type GraphStatus struct {
 	Status          string   `json:"status"`
+	Source          string   `json:"source,omitempty"`
 	Reason          string   `json:"reason,omitempty"`
 	CredentialStore string   `json:"credential_store,omitempty"`
 	SignedIn        bool     `json:"signed_in"`
@@ -356,29 +358,49 @@ func (a *App) Doctor(ctx context.Context, actor access.Actor) (Diagnosis, error)
 	}
 	result := Diagnosis{OS: runtime.GOOS, Architecture: runtime.GOARCH, Database: a.DB.Path(), Operator: actor,
 		Versions: Manifest{Build: a.Build, Schema: a.DB.Version, Prompt: decision.PromptVersion, Ruleset: "none", Policy: decision.PolicyVersion},
-		Graph:    GraphStatus{Status: "BLOCKED", Reason: "configure a tenant-authorized public client using mailops setup", Scopes: []string{}},
+		Graph:    GraphStatus{Status: "BLOCKED", Source: "graph", Reason: "configure a tenant-authorized public client using mailops setup (or -source outlook-com on Windows Classic Outlook)", Scopes: []string{}},
 	}
 	rev, err := registry.Latest(ctx, a.DB, actor)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return Diagnosis{}, err
 	}
 	result.Versions.Registry = rev.ID
-	if a.GraphSecrets != nil {
-		result.Graph.CredentialStore = a.GraphSecrets.Backend()
-	}
-	if a.GraphAuth != nil {
-		status, err := a.GraphAuth.Status(ctx)
-		if err == nil && status.SignedIn {
+	if a.OutlookCOM != nil {
+		result.Graph.Source = "outlook-com"
+		result.Graph.CredentialStore = "outlook-classic-session"
+		st, err := a.OutlookCOM.Status(ctx)
+		if err == nil && st.Ready {
 			err = a.Mail.CheckMailbox(ctx, actor)
 		}
 		if err != nil {
-			result.Graph.Reason = workerError(err, "Graph authentication unavailable").Error()
+			result.Graph.Reason = workerError(err, "Classic Outlook COM unavailable").Error()
 		} else {
-			result.Graph = GraphStatus{Status: "SIGNED_IN", CredentialStore: result.Graph.CredentialStore, SignedIn: status.SignedIn, Scopes: status.Scopes}
+			result.Graph = GraphStatus{
+				Status:          "READY",
+				Source:          "outlook-com",
+				CredentialStore: "outlook-classic-session",
+				SignedIn:        true,
+				Scopes:          []string{"outlook-com:read-only"},
+			}
 		}
-	} else if a.GraphSecrets != nil {
-		if err := a.GraphSecrets.Check(ctx); err != nil {
-			result.Graph.Reason = workerError(err, "Graph credential store unavailable").Error()
+	} else {
+		if a.GraphSecrets != nil {
+			result.Graph.CredentialStore = a.GraphSecrets.Backend()
+		}
+		if a.GraphAuth != nil {
+			status, err := a.GraphAuth.Status(ctx)
+			if err == nil && status.SignedIn {
+				err = a.Mail.CheckMailbox(ctx, actor)
+			}
+			if err != nil {
+				result.Graph.Reason = workerError(err, "Graph authentication unavailable").Error()
+			} else {
+				result.Graph = GraphStatus{Status: "SIGNED_IN", Source: "graph", CredentialStore: result.Graph.CredentialStore, SignedIn: status.SignedIn, Scopes: status.Scopes}
+			}
+		} else if a.GraphSecrets != nil {
+			if err := a.GraphSecrets.Check(ctx); err != nil {
+				result.Graph.Reason = workerError(err, "Graph credential store unavailable").Error()
+			}
 		}
 	}
 	result.Codex, err = a.Decision.Probe(ctx, actor)

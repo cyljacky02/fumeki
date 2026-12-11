@@ -41,6 +41,9 @@ go build -o mailops.exe ./cmd/mailops
 ```
 
 - **Default data directory:** `%LOCALAPPDATA%\MailOps` (local NTFS volume only; UNC/network shares and FAT32/exFAT are rejected). Override with `-data-dir` or `MAILOPS_DATA_DIR`.
+- **Mail source on Windows:**
+  - **Delegated Graph (default):** `.\mailops.exe setup -tenant <tenant-id> -client-id <public-client-id>` once an IT-approved delegated `Mail.Read` public client is available.
+  - **Classic Outlook desktop COM (Local POC alternative, ADR 0013):** With Classic Outlook for Windows open and signed in, run `.\mailops.exe setup -source outlook-com` to pin your Outlook store and choose observed folders (strictly read-only; no Entra client ID required; New Outlook for Windows does not support COM).
 - **Codex CLI on Windows:** Install the native `codex.exe` binary and sign in (`codex login`). MailOps rejects `.cmd`/`.bat` shims (`-codex-path` must point to the native `codex.exe`).
 - **Profile-less services / Windows containers:** If DPAPI is unavailable, provision an external 32-byte key file via `mailops.exe keygen -out <path>` and pass `-credential-key-file` or `MAILOPS_CREDENTIAL_KEY_FILE`.
 

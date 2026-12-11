@@ -71,6 +71,7 @@ export type Health = {
   sync: {
     folders?: FolderCheckpoint[] | null
     open_gaps?: Gap[] | null
+    historical_gaps?: Gap[] | null
     recent_rounds?: Round[] | null
     latest_reconcile?: Round | null
     coverage: Coverage
@@ -118,6 +119,7 @@ export type Evidence = {
   item: MailItem
   logical_email_id: string
   identity_state?: string
+  observed_as?: string
   status: string
   reason?: string
   revision?: { id: string; body_text?: string; recorded_at?: string; attachments?: Attachment[] | null } | null

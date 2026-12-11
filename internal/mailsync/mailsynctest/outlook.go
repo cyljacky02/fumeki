@@ -124,6 +124,18 @@ func (f *FakeOutlook) Move(id, folder, newID string) {
 	}
 }
 
+// MoveResettingCreation simulates a store that also resets CreationTime on
+// a move (the unverified case of the ADR 0013 P06 rule).
+func (f *FakeOutlook) MoveResettingCreation(id, folder, newID string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if it := f.find(id); it != nil {
+		it.Folder, it.ID = folder, newID
+		f.touchLocked(it)
+		it.Created = it.Modified
+	}
+}
+
 func (f *FakeOutlook) Delete(id string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

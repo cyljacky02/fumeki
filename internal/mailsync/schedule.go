@@ -178,8 +178,18 @@ func (s *Service) Health(ctx context.Context, actor access.Actor) (SyncHealth, e
 	if err != nil {
 		return out, err
 	}
+	inBackfill := func(g Gap) bool {
+		for _, b := range scope.Backfills {
+			if g.Start.Before(b.End) && g.End.After(b.Start) {
+				return true
+			}
+		}
+		return false
+	}
 	for _, g := range unresolved {
-		if g.End != nil && !g.End.After(out.Boundary.WindowStart) {
+		// Historical: entirely before the rolling window and outside every
+		// Backfill range, so outside today's Observation Boundary.
+		if g.End != nil && !g.End.After(out.Boundary.WindowStart) && !inBackfill(g) {
 			out.HistoricalGaps = append(out.HistoricalGaps, g)
 		} else {
 			out.OpenGaps = append(out.OpenGaps, g)

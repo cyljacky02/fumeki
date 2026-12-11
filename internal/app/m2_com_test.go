@@ -336,3 +336,36 @@ func TestTARGETEDCOMCopyIsNotConflatedWithMovedOriginal(t *testing.T) {
 		t.Fatalf("case link = %+v", current.Links)
 	}
 }
+
+// TARGETED (story 25 fallback, final spec review 2): if a real Outlook move
+// also resets CreationTime, the moved email becomes a distinct Mailbox Item
+// (never conflated); the case link still resolves through the Logical Email
+// to the observed copy, so it is not orphaned.
+func TestTARGETEDCOMMoveWithoutProofResolvesCaseLinkThroughLogicalEmail(t *testing.T) {
+	h, fake := comHarness(t)
+	fake.Add(comMail("00Y", comInbox, "Order Y", h.clock.Now().Add(-time.Hour)))
+	h.setScope(7, comInbox, comSent)
+	h.startWorkers()
+	h.waitRound(h.tick().Poll.ID, "complete")
+	y := h.itemID("00Y")
+	h.evidenceReady("00Y")
+	var receipt cases.Receipt
+	h.api.call("POST", "/cases/commit", fmt.Sprintf(`{"kind":"create","idempotency_key":"case-y","mail_id":%q,"fields":{"title":"Track Y"},"reason":"operator confirmed"}`, y), 200, &receipt)
+	h.clock.Advance(5 * time.Minute)
+	fake.MoveResettingCreation("00Y", comSent, "00Y2")
+	h.waitRound(h.tick().Poll.ID, "complete")
+	moved := h.evidenceReady("00Y2")
+	if moved.Item.ID == y {
+		t.Fatal("unproven move was rebound")
+	}
+	var original evidence.Detail
+	h.api.call("GET", "/mail/"+y, "", 200, &original)
+	if original.Item.Candidate || original.ObservedAs != moved.Item.ID || original.LogicalEmailID != moved.LogicalEmailID {
+		t.Fatalf("original %+v does not resolve to the observed copy %s", original, moved.Item.ID)
+	}
+	var current cases.Detail
+	h.api.call("GET", "/cases/"+receipt.CaseID, "", 200, &current)
+	if len(current.Links) != 1 || current.Links[0].Mail.ID != y {
+		t.Fatalf("case link = %+v", current.Links)
+	}
+}

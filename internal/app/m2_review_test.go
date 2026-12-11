@@ -395,3 +395,43 @@ func TestTARGETEDStoreWithoutSentItemsCanBeScoped(t *testing.T) {
 	g.Faults = []*mailsynctest.Fault{{Match: "/mailFolders/sentitems", Status: 503, Times: 1}}
 	h.api.call("POST", "/scope", `{"folder_ids":["inbox"],"days":3}`, 503, nil)
 }
+
+// TARGETED (final spec review 1, stories 36/41): a folder whose transient
+// faults exhaust the round's folder retries is not blocked for scheduled
+// polls; once the fault clears, the next scheduled poll recovers it and
+// resolves its gap without operator action.
+func TestTARGETEDTransientFolderExhaustionRecoversAutomatically(t *testing.T) {
+	h, g := graphHarness(t)
+	g.Add(graphMail("A", "inbox", h.clock.Now().Add(-time.Hour)))
+	h.setScope(7, "inbox")
+	if _, err := h.runRound(h.tick().Poll.ID); err != nil {
+		t.Fatal(err)
+	}
+	g.Faults = []*mailsynctest.Fault{{Match: "/inbox/messages/delta", Status: 503, Times: 5}}
+	h.clock.Advance(5 * time.Minute)
+	poll := h.tick().Poll
+	for range 10 {
+		if r, _ := h.runRound(poll.ID); r.State == "blocked" {
+			break
+		}
+		h.clock.Advance(20 * time.Minute)
+	}
+	if _, _, state := h.checkpoint("inbox"); state == "blocked" {
+		t.Fatal("transient exhaustion blocked the folder for scheduled polls")
+	}
+	if gaps := h.health().Sync.OpenGaps; len(gaps) != 1 || gaps[0].Kind != "folder_unavailable" {
+		t.Fatalf("gaps after exhaustion = %+v", gaps)
+	}
+	g.Add(graphMail("B", "inbox", h.clock.Now()))
+	h.clock.Advance(10 * time.Minute)
+	next := h.tick().Poll
+	if next == nil {
+		t.Fatal("scheduled poll skipped the transiently failing folder")
+	}
+	if r, err := h.runRound(next.ID); err != nil || r.Added != 1 {
+		t.Fatalf("recovery poll = %+v, %v", r, err)
+	}
+	if gaps := h.health().Sync.OpenGaps; len(gaps) != 0 {
+		t.Fatalf("gap not resolved after recovery: %+v", gaps)
+	}
+}

@@ -108,7 +108,26 @@ func caseMailFrom(item mailsync.Item, revision string) cases.Mail {
 
 func (a *App) caseMail(ctx context.Context, tx *sql.Tx, id string) (cases.Mail, error) {
 	item, revision, err := a.Evidence.MailFactsTx(ctx, tx, id)
-	return caseMailFrom(item, revision), err
+	if err != nil {
+		return caseMailFrom(item, revision), err
+	}
+	mail := caseMailFrom(item, revision)
+	if !item.Candidate {
+		// Story 25: a link never orphans when its Mailbox Item is no longer
+		// observed but a copy of the same Logical Email is (a COM move the
+		// source could not prove as a move): resolve through that copy.
+		copyItem, ok, err := a.Evidence.ActiveCopyTx(ctx, tx, id)
+		if err != nil {
+			return mail, err
+		}
+		if ok {
+			mail.OutsideScope = false
+			if copyItem.WebLink != "" {
+				mail.OutlookURL = copyItem.WebLink
+			}
+		}
+	}
+	return mail, nil
 }
 
 func (a *App) caseReplies(ctx context.Context, tx *sql.Tx, id string) ([]cases.Mail, error) {

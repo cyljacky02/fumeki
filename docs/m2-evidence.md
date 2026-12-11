@@ -1,6 +1,6 @@
 # M2 acceptance evidence (issue #22)
 
-Status as of 2026-12-11, branch `cyljacky02/m2-reliable-mail-per-folder-delta-checkpoints-du`.
+Status as of 2026-12-11, branch `cyljacky02/m2-reliable-mail-per-folder-delta-checkpoints-du`. CI results are listed against the commit they ran on; see the CI row.
 
 - **TARGETED** results come from injected seams: the Graph `http.RoundTripper`, the Classic Outlook COM JSON executor, a real temporary SQLite database, `codexstub` and the clock. They are never counted as LIVE.
 - **LIVE (Local Classic Outlook)** and **LIVE (Graph Delta)** are reported separately, as ADR 0013 and the owner decision of 2026-12-11 require.
@@ -10,9 +10,9 @@ Status as of 2026-12-11, branch `cyljacky02/m2-reliable-mail-per-folder-delta-ch
 | Scenario | Mode | Status | Evidence |
 |---|---|---|---|
 | A02 Sync Baseline, recurring delta / watermark poll, Backfill, ID-set reconciliation | TARGETED | PASS (local macOS, `go test -race ./...`) | `TestTARGETEDCOMRecurringSyncMoveAndReconcile`, `TestTARGETEDCOMBackfillAgeingCacheAndUnavailability`, `TestTARGETEDGraphDeltaAtomicityMoveAndReconcile` |
-| A03 replay, dedup, atomic checkpoints, edge cases | TARGETED | PASS (local) | see A03 table |
+| A03 replay, dedup, atomic checkpoints, edge cases | TARGETED | PASS (local), **except story 23 for body-only edits** (P04b owner decision) | see the A03 table |
 | A05 failures, backoff, rebaseline, independent processing | TARGETED | PASS (local) | see A05 table |
-| Cross-platform CI (Windows, Linux `-race`, macOS `-race`, container smoke, UI) | TARGETED | PASS | PR #23 run [48767792241](https://github.com/cyljacky02/fumeki/actions/runs/48767792241) at `7ff6ceb`: all 5 jobs pass; Windows runs the real COM script under `powershell.exe` 5.1 |
+| Cross-platform CI (Windows, Linux `-race`, macOS `-race`, container smoke, UI) | TARGETED | **PENDING on the review-fix head** (see the review follow-up section) | Last fully green run [48767792241](https://github.com/cyljacky02/fumeki/actions/runs/48767792241) was at `7ff6ceb`, before the P01–P09 fixes. On the Windows runner the real COM script test runs under `powershell.exe` 5.1; locally it is skipped unless `pwsh` is installed. |
 | A02/A03/A05 on real mailbox mail | LIVE (Local Classic Outlook) | **PENDING**: operator Windows host | spike and checklist below |
 | A02/A03/A05 on real mailbox mail | LIVE (Graph Delta) | **BLOCKED** | tenant Admin Consent for `Mail.Read` (2026-12-11) |
 
@@ -50,7 +50,7 @@ Status as of 2026-12-11, branch `cyljacky02/m2-reliable-mail-per-folder-delta-ch
 | Check | Test | Observed |
 |---|---|---|
 | `429 Retry-After` honoured | `TestTARGETEDGraphFaultsLeaveDurableRoundState` (M1, still passing) | `retry_at` and job `available_at` ≥ Retry-After |
-| `503` without a header: capped jittered backoff, then recovery | `TestTARGETEDGraphFaultsRebaselineOfflineAndCoverage` | first backoff within (0, 2 s]; completes after the clock advances |
+| `503` without a header: per-folder capped backoff with jitter (first step in [15 s, 30 s]), then recovery | `TestTARGETEDGraphFaultsRebaselineOfflineAndCoverage`, `TestTARGETEDFolderLocalRetryDoesNotStallHealthyFolder`, `TestTARGETEDTransientFolderExhaustionRecoversAutomatically` | first wait in (0, 31 s]; completes after the clock advances; after 5 transient failures the folder is degraded, not blocked, and the next scheduled poll recovers it |
 | `401` → `reauth_required`; automatic polls pause; checkpoint kept | same | tick reports `paused`; cursor and generation unchanged; a manual sync resumes from the deltaLink |
 | `403` blocks only the denied folder | same | other folder synced; `permission_denied` gap; scheduled polls skip the folder; the gap resolves after a manual sync succeeds |
 | `410` → generation +1, gap, rebaseline and reconciliation | same | `rebaseline_410` gaps resolved by the follow-up reconciliation |
@@ -90,20 +90,33 @@ Before the run, start `mailops serve` with `-source outlook-com` on a new build.
 
 | ID | Disposition | Fix | TARGETED regression test |
 |---|---|---|---|
-| P01 SyncCoverage overclaim | Confirmed | A reconciliation resolves a gap only for the span it observed. An unobserved head is carried forward as a new append-only gap. Health separates open gaps from historical ones. | `TestTARGETEDPartialGapCoverageIsNotCertified` |
+| P01 SyncCoverage overclaim | Confirmed | A reconciliation resolves a gap only for the span it observed. An unobserved head is carried forward as a new append-only gap. The Health API and UI separate open gaps from historical ones (historical = entirely before the rolling window and outside Backfill ranges). | `TestTARGETEDPartialGapCoverageIsNotCertified` |
 | P02 stale concurrent commits | Confirmed | Commit-time version check on removals; observation-time guard on upserts and membership resurrection; rebind re-checked at commit. | `TestTARGETEDReconcileDoesNotCommitStaleObservations` (barriers) |
 | P03 false-success retry | Confirmed | `POST /jobs/{id}/retry` reopens a blocked mail round atomically, refusing superseded scopes and concurrent polls. A blocked round is never reported as success. Retries are audited. | `TestTARGETEDFolderRetriesExhaustedThenOperatorRetry`, `TestTARGETEDAbandonedRoundIsReplacedNotStalled`, `TestTARGETEDOperatorRetryRefusesUnsafeReopen` |
 | P04 evidence provenance | (a) Confirmed and fixed; (b) **owner decision** | (a) The body read is verified against the observation's business digest. (b) Body-only edits: see below. | `TestTARGETEDEvidenceNeverCommitsAgainstStaleObservation` |
 | P05 folder event time | Confirmed | Immutable per-scope, per-folder event field (sent for the source's Sent Items, received otherwise), used everywhere. | `TestTARGETEDFolderSpecificObservationBoundary`, real-script test |
-| P06 COM conflation | Confirmed | Rebind requires the old EntryID to be absent plus a matching `CreationTime`. **Unverified assumption:** Microsoft documents only that "a message store sets this property for each message that it creates", and Exchange implements a move as copy plus delete, so a move may also reset `CreationTime`. If so, the rule fails safe: a moved item becomes a distinct Mailbox Item (never conflated), Evidence still deduplicates it into the same Logical Email, and the Case Email Link stays on the original row. Story 25 would then need the Logical Email fallback. LIVE spike item 1 decides this. | `TestTARGETEDCOMCopyIsNotConflatedWithMovedOriginal` (plus the existing move test) |
-| P07 folder stall | Confirmed | Per-folder retry state and backoff. The round waits only when all unfinished folders are backing off. | `TestTARGETEDFolderLocalRetryDoesNotStallHealthyFolder` |
+| P06 COM conflation | Confirmed | A rebind requires the old EntryID to be absent plus a matching `CreationTime`. **Unverified assumption:** Microsoft documents only that "a message store sets this property for each message that it creates", and Exchange implements a move as copy plus delete, so a move may also reset `CreationTime`. If it does, the rule fails safe: the moved item becomes a distinct Mailbox Item (never conflated), and the story 25 fallback applies. The original's mail detail reports `observed_as` (the copy in the same Logical Email), and case-proposal admissibility resolves through it. The admissibility mapping is reviewed but not tested end to end, which needs a Codex proposal. LIVE spike item 1 decides the assumption. | `TestTARGETEDCOMCopyIsNotConflatedWithMovedOriginal`, `TestTARGETEDCOMMoveWithoutProofResolvesCaseLinkThroughLogicalEmail`, existing move test |
+| P07 folder stall | Confirmed | Per-folder retry state with capped, jittered backoff that resets after a successful page and does not spend the job's retry budget (`jobs.Defer`). The round waits only when all unfinished folders are backing off. Transient exhaustion marks the folder `degraded` (still polled), not `blocked`. Only permanent faults block a folder. | `TestTARGETEDFolderLocalRetryDoesNotStallHealthyFolder`, `TestTARGETEDTransientFolderExhaustionRecoversAutomatically` |
 | P08 reconcile dedup | Confirmed | Dedup matches range, rolling window, folders and trigger. | `TestTARGETEDReconcileDedupRespectsRange` |
 | P09 401 recovery | Confirmed | One controlled refresh-token grant plus one retry; resume on the first tick after re-authentication (a restart). | `TestTARGETEDGraph401TriggersOneControlledRefresh`, `TestTARGETEDReauthResumesFromCheckpointAfterRestart` |
 | CI `TestServeNonLoopback…` | Pre-existing timing fragility, made more likely by M2 | Under CPU contention it fails 18/120 on the branch and 4/120 on pre-M2 `main`. The test now stops `serve` after its listening banner; the security assertions are unchanged. | 0/120 under the same contention |
 
+### Final independent review of the fixes (two reviewers)
+
+- Both reviewers confirmed every named P01–P09 test fails when its fix is reverted.
+- They found, and the follow-up commits fix:
+  - a historical gap remainder suppressed new gaps of the same kind;
+  - folder and job retry budgets were coupled;
+  - transient folder exhaustion blocked the folder for scheduled polls;
+  - operator retry refused `retry_wait` rounds and could reopen an older poll after a newer one;
+  - rebind staleness was checked after the write;
+  - the removal timestamp preceded the observation;
+  - a store without Sent Items could not be scoped;
+  - historical gaps ignored Backfill ranges and were hidden from the UI.
+
 ## Decisions and known limits (this branch)
 
-- **Body-only edits (P04b, OWNER DECISION REQUIRED).**
+- **Body-only edits (P04b, OWNER DECISION REQUIRED).** The spec requires the fingerprint to include the "body/attachment content version when fetched". Today a body-only edit with unchanged metadata never triggers a fetch, so story 23 is **not met** for that case. This is a gap against the spec as written, not only an open trade-off.
   - The business fingerprint covers metadata and headers, not body bytes. Neither source exposes a cheap body version: Graph change keys and COM modification times also move on read/unread.
   - Story 23 (a new revision for genuine content changes) and story 22 (no work for read/unread) cannot both be met exactly without downloading bodies.
   - Options:

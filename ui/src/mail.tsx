@@ -95,6 +95,7 @@ export function MailEvidence({ data, csrf, onChange }: { data: Evidence; csrf?: 
       <div><dt>Identity</dt><dd><Tag tone={identity === 'observed' ? 'good' : 'warning'}>{labelFor(identity)}</Tag>{identityNotes[identity] && <p className="small">{identityNotes[identity]}</p>}</dd></div>
       <div><dt>Folders</dt><dd>{list(item.folder_ids).length ? list(item.folder_ids).map(folderName).join(', ') : '—'}</dd></div>
       {!!removed.length && <div><dt>Removed from</dt><dd>{removed.map(folderName).join(', ')}<p className="small">No longer observed in these folders; earlier evidence is kept.</p></dd></div>}
+      {data.observed_as && <div><dt>Now observed as</dt><dd><a href={`#/mail/${encodeURIComponent(data.observed_as)}`}>another copy of this email</a><p className="small">Same Logical Email in a selected folder; case links resolve through it.</p></dd></div>}
       <div><dt>Classification</dt><dd>{item.candidate ? 'Candidate' : 'Excluded'}{item.reason ? ` · ${item.reason}` : ''}</dd></div>
     </dl>
     <OutlookLink value={item.web_link} />

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"math/rand/v2"
 	"slices"
 	"time"
 
@@ -846,7 +847,8 @@ func folderRetryDelay(attempts int, after time.Duration) time.Duration {
 	if after > 0 {
 		return min(after, time.Hour)
 	}
-	return min(30*time.Second<<min(attempts-1, 10), 15*time.Minute)
+	base := min(30*time.Second<<min(attempts-1, 10), 15*time.Minute)
+	return base/2 + rand.N(base/2+1) // jitter: [base/2, base]
 }
 
 // folderFailure isolates folder-specific failures (permission denied, folder
@@ -894,7 +896,14 @@ func (s *Service) folderFailure(ctx context.Context, r *roundRun, folder string,
 			kind = "permission_denied"
 		}
 		if pollClass(r.Kind) {
-			if _, err := tx.ExecContext(ctx, `UPDATE mail_sync_checkpoints SET state='blocked',reason=? WHERE scope_id=? AND folder_id=?`, reason, r.ScopeID, folder); err != nil {
+			// Only a permanent fault blocks the folder for scheduled polls
+			// (no tight loop). Transient exhaustion leaves it degraded, so
+			// the next scheduled poll retries it automatically (stories 36/41).
+			state := "blocked"
+			if failure.Kind == FailureUnavailable {
+				state = "degraded"
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE mail_sync_checkpoints SET state=?,reason=? WHERE scope_id=? AND folder_id=?`, state, reason, r.ScopeID, folder); err != nil {
 				return err
 			}
 		}

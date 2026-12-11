@@ -107,7 +107,10 @@ func (s *Service) reconcilePage(ctx context.Context, r *roundRun, pc pageContext
 			}
 			added, updated = added+a, updated+u
 		}
-		removed, err := s.commitRemoved(ctx, tx, r, pc, p.folder, extra, observedAt)
+		// Absence was observed by the listing, which started after the
+		// round's cutoff; stamping the cutoff lets any later observation of
+		// the item supersede this removal (P02).
+		removed, err := s.commitRemoved(ctx, tx, r, pc, p.folder, extra, r.CutoffAt)
 		if err != nil {
 			return err
 		}

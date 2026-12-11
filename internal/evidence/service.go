@@ -21,13 +21,17 @@ type Input struct {
 }
 
 type Detail struct {
-	Item           mailsync.Item   `json:"item"`
-	LogicalEmailID string          `json:"logical_email_id"`
-	IdentityState  string          `json:"identity_state"`
-	Status         string          `json:"status"`
-	Reason         string          `json:"reason"`
-	Revision       *Revision       `json:"revision"`
-	Replies        []mailsync.Item `json:"replies"`
+	Item           mailsync.Item `json:"item"`
+	LogicalEmailID string        `json:"logical_email_id"`
+	IdentityState  string        `json:"identity_state"`
+	Status         string        `json:"status"`
+	Reason         string        `json:"reason"`
+	Revision       *Revision     `json:"revision"`
+	// ObservedAs names another Mailbox Item of the same Logical Email that
+	// is still observed when this one is not (for example a Classic Outlook
+	// move recorded as a new item): case links resolve through it.
+	ObservedAs string          `json:"observed_as,omitempty"`
+	Replies    []mailsync.Item `json:"replies"`
 }
 
 type Revision struct {

@@ -167,6 +167,11 @@ func (s *Service) detail(ctx context.Context, itemID string) (Detail, error) {
 	if out.Revision.Attachments, err = readAttachments(ctx, tx, id); err != nil {
 		return Detail{}, err
 	}
+	if !item.Candidate {
+		if out.ObservedAs, err = s.activeCopy(ctx, tx, item.ID, out.LogicalEmailID); err != nil {
+			return Detail{}, err
+		}
+	}
 	matches, err := s.replyCandidates(ctx, tx, item, id)
 	if err != nil {
 		return Detail{}, err
@@ -176,6 +181,60 @@ func (s *Service) detail(ctx context.Context, itemID string) (Detail, error) {
 	}
 	out.Status, out.Reason = "available", ""
 	return out, tx.Commit()
+}
+
+// activeCopy finds another Mailbox Item with evidence in the same Logical
+// Email that is a current candidate. Collision and pending identities have
+// their own Logical Emails, so they never qualify.
+func (s *Service) activeCopy(ctx context.Context, tx *sql.Tx, itemID, logicalID string) (string, error) {
+	if logicalID == "" {
+		return "", nil
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT item_id FROM evidence_revisions WHERE logical_email_id=? AND item_id<>? ORDER BY item_id`, logicalID, itemID)
+	if err != nil {
+		return "", err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return "", err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Close(); err != nil {
+		return "", err
+	}
+	for _, id := range ids {
+		other, err := s.mail.ItemTx(ctx, tx, id)
+		if err != nil {
+			return "", err
+		}
+		if other.Candidate {
+			return id, nil
+		}
+	}
+	return "", nil
+}
+
+// ActiveCopyTx resolves a Mailbox Item that is no longer observed to a
+// still-observed copy of the same Logical Email, for case link resolution.
+func (s *Service) ActiveCopyTx(ctx context.Context, tx *sql.Tx, itemID string) (mailsync.Item, bool, error) {
+	var logicalID string
+	err := tx.QueryRowContext(ctx, `SELECT logical_email_id FROM evidence_revisions WHERE item_id=? ORDER BY recorded_at DESC LIMIT 1`, itemID).Scan(&logicalID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return mailsync.Item{}, false, nil
+	}
+	if err != nil {
+		return mailsync.Item{}, false, err
+	}
+	id, err := s.activeCopy(ctx, tx, itemID, logicalID)
+	if err != nil || id == "" {
+		return mailsync.Item{}, false, err
+	}
+	item, err := s.mail.ItemTx(ctx, tx, id)
+	return item, err == nil, err
 }
 
 // Revision returns an audited historical revision for the given Mailbox Item.

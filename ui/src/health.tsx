@@ -117,6 +117,7 @@ function SyncFreshness({ data, folderName }: { data: Health['sync']; folderName:
   const coverage = data.coverage
   const folders = list(data.folders)
   const gaps = list(data.open_gaps)
+  const historical = list(data.historical_gaps)
   const rounds = list(data.recent_rounds)
   const warnings = list(data.warnings)
   const reconcile = data.latest_reconcile
@@ -157,6 +158,10 @@ function SyncFreshness({ data, folderName }: { data: Health['sync']; folderName:
       <p className="small">A Sync Gap marks a range where mail evidence may be missing or cannot be confirmed. It is not proof that a reply is missing.</p>
       {!gaps.length ? <Empty>No open Sync Gaps.</Empty> : <GapTable gaps={gaps} folderName={folderName} />}
     </Card>
+    {!!historical.length && <Card title="Unverified history before the rolling window">
+      <p className="small">These unresolved gaps lie entirely before today's window, so they do not affect current coverage. Their ranges stay unverified for historical questions; a date-range Reconcile over a whole gap resolves it.</p>
+      <GapTable gaps={historical} folderName={folderName} />
+    </Card>}
     <Card title="Recent sync rounds">
       {!rounds.length ? <Empty>No sync rounds have run yet.</Empty> : <RoundTable rounds={rounds} />}
     </Card>

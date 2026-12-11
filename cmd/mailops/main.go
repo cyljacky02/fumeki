@@ -126,6 +126,9 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		if selectedSource == "" {
 			selectedSource = "graph"
 		}
+		if err := refuseSourceSwitch(ctx, db, cfg.Source, selectedSource); err != nil {
+			return err
+		}
 		switch selectedSource {
 		case "outlook-com":
 			storeID, err := chooseOutlookStore(ctx, current, out, cfg.OutlookStoreID)
@@ -326,6 +329,26 @@ func serve(ctx context.Context, out io.Writer, a *app.App, opts serveOptions) er
 	}
 	<-srvDone
 	return runErr
+}
+
+// refuseSourceSwitch rejects changing the mail source on a data directory
+// that already holds mail: Classic Outlook COM and Graph use different
+// Mailbox identities, so items, Logical Emails and links would duplicate.
+func refuseSourceSwitch(ctx context.Context, db *store.DB, current, selected string) error {
+	if current == "" {
+		current = "graph"
+	}
+	if strings.EqualFold(current, selected) {
+		return nil
+	}
+	var scopes int
+	if err := db.Read.QueryRowContext(ctx, `SELECT count(*) FROM mail_scope_versions`).Scan(&scopes); err != nil {
+		return err
+	}
+	if scopes > 0 {
+		return mailsync.ErrSourceChanged
+	}
+	return nil
 }
 
 func doctor(ctx context.Context, out io.Writer, a *app.App) error {

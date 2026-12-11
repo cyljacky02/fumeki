@@ -1,4 +1,5 @@
-// Package jobs implements the durable M1 worker queue.
+// Package jobs implements durable SQLite worker queues with leases,
+// priorities, capped retry and operator requeue.
 package jobs
 
 import (
@@ -6,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"math/rand/v2"
 	"time"
 
 	"github.com/cyljacky02/fumeki/internal/store"
@@ -109,12 +111,42 @@ func Requeue(ctx context.Context, db *store.DB, id int64) error {
 	})
 }
 
-// Work runs one independently scheduled job at a time for a kind.
-func Work(ctx context.Context, db *store.DB, kind string, handle func(context.Context, Job) error) error {
-	ticker := time.NewTicker(500 * time.Millisecond)
+type options struct {
+	now     func() time.Time
+	timeout time.Duration
+	poll    time.Duration
+}
+
+type Option func(*options)
+
+// WithClock injects the clock (the TARGETED clock seam).
+func WithClock(now func() time.Time) Option { return func(o *options) { o.now = now } }
+
+// WithTimeout bounds one job run; the lease is renewed while it runs.
+func WithTimeout(d time.Duration) Option { return func(o *options) { o.timeout = d } }
+
+// WithPollInterval sets how often an idle worker looks for ready jobs.
+func WithPollInterval(d time.Duration) Option { return func(o *options) { o.poll = d } }
+
+const (
+	leaseDuration = 2 * time.Minute
+	maxAttempts   = 5
+	maxRetryAfter = time.Hour
+	maxBackoff    = 15 * time.Minute
+)
+
+// Work runs one independently scheduled job at a time for a kind. Each kind
+// has its own worker, so a slow or failing kind (Codex analysis) never
+// blocks another (mail sync, evidence, reconciliation).
+func Work(ctx context.Context, db *store.DB, kind string, handle func(context.Context, Job) error, opts ...Option) error {
+	o := options{now: time.Now, timeout: 10 * time.Minute, poll: 500 * time.Millisecond}
+	for _, opt := range opts {
+		opt(&o)
+	}
+	ticker := time.NewTicker(o.poll)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
-		claimed, err := claim(ctx, db, kind)
+		claimed, err := claim(ctx, db, kind, o.now())
 		if errors.Is(err, sql.ErrNoRows) {
 			select {
 			case <-ctx.Done():
@@ -125,50 +157,105 @@ func Work(ctx context.Context, db *store.DB, kind string, handle func(context.Co
 		if err != nil {
 			return err
 		}
-		workCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+		workCtx, cancel := context.WithTimeout(ctx, o.timeout)
+		renewed := make(chan struct{})
+		go func() {
+			defer close(renewed)
+			renew := time.NewTicker(leaseDuration / 4)
+			defer renew.Stop()
+			for {
+				select {
+				case <-workCtx.Done():
+					return
+				case <-renew.C:
+					_ = db.Write(workCtx, func(tx *sql.Tx) error {
+						_, err := tx.ExecContext(workCtx, `UPDATE jobs SET lease_until=? WHERE id=? AND state='running'`, o.now().Add(leaseDuration).UnixMilli(), claimed.ID)
+						return err
+					})
+				}
+			}
+		}()
 		err = handle(workCtx, claimed)
 		if err == nil {
 			err = workCtx.Err()
 		}
 		cancel()
+		<-renewed
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if err := complete(ctx, db, claimed, err); err != nil {
+		if err := complete(ctx, db, claimed, err, o.now()); err != nil {
 			return err
 		}
 	}
 	return ctx.Err()
 }
 
-func claim(ctx context.Context, db *store.DB, kind string) (Job, error) {
+func claim(ctx context.Context, db *store.DB, kind string, now time.Time) (Job, error) {
 	var j Job
 	var data string
-	now := time.Now()
 	err := db.Write(ctx, func(tx *sql.Tx) error {
 		return tx.QueryRowContext(ctx, `UPDATE jobs SET state='running',attempts=attempts+1,lease_until=?
   WHERE id=(SELECT id FROM jobs WHERE kind=? AND ((state IN ('queued','retry_wait') AND available_at<=?) OR (state='running' AND lease_until<=?)) ORDER BY priority DESC,id LIMIT 1)
-  RETURNING id,kind,job_key,payload,attempts,retry_generation`, now.Add(11*time.Minute).UnixMilli(), kind, now.UnixMilli(), now.UnixMilli()).Scan(&j.ID, &j.Kind, &j.Key, &data, &j.Attempts, &j.RetryGeneration)
+  RETURNING id,kind,job_key,payload,attempts,retry_generation`, now.Add(leaseDuration).UnixMilli(), kind, now.UnixMilli(), now.UnixMilli()).Scan(&j.ID, &j.Kind, &j.Key, &data, &j.Attempts, &j.RetryGeneration)
 	})
 	j.Payload = json.RawMessage(data)
 	return j, err
 }
 
-func complete(ctx context.Context, db *store.DB, j Job, workErr error) error {
+// RetryDelay honours an upstream Retry-After (capped at one hour); without
+// one it applies capped exponential backoff with jitter.
+func RetryDelay(after time.Duration, attempts int) time.Duration {
+	if after > 0 {
+		return min(after, maxRetryAfter)
+	}
+	base := min(time.Second<<min(attempts, 20), maxBackoff)
+	return base/2 + rand.N(base/2+1)
+}
+
+func complete(ctx context.Context, db *store.DB, j Job, workErr error, now time.Time) error {
 	var after int64
 	state, reason := "succeeded", ""
 	if workErr != nil {
 		state = "needs_attention"
 		reason = workErr.Error()
 		var retry *retryable
-		if errors.As(workErr, &retry) && j.Attempts < 5 {
+		if errors.As(workErr, &retry) && j.Attempts < maxAttempts {
 			state = "retry_wait"
-			delay := min(max(retry.after, time.Second<<j.Attempts), 24*time.Hour)
-			after = time.Now().Add(delay).UnixMilli()
+			after = now.Add(RetryDelay(retry.after, j.Attempts)).UnixMilli()
 		}
 	}
 	return db.Write(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `UPDATE jobs SET state=?,reason=?,available_at=?,lease_until=NULL WHERE id=?`, state, reason, after, j.ID)
 		return err
 	})
+}
+
+// KindBacklog counts unfinished jobs for one queue.
+type KindBacklog struct {
+	Kind           string `json:"kind"`
+	Queued         int    `json:"queued"`
+	Running        int    `json:"running"`
+	RetryWait      int    `json:"retry_wait"`
+	NeedsAttention int    `json:"needs_attention"`
+}
+
+// Backlog reports the Processing Backlog by job kind.
+func Backlog(ctx context.Context, db *store.DB) ([]KindBacklog, error) {
+	rows, err := db.Read.QueryContext(ctx, `SELECT kind,
+		sum(state='queued'),sum(state='running'),sum(state='retry_wait'),sum(state='needs_attention')
+		FROM jobs WHERE state<>'succeeded' GROUP BY kind ORDER BY kind`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []KindBacklog{}
+	for rows.Next() {
+		var b KindBacklog
+		if err := rows.Scan(&b.Kind, &b.Queued, &b.Running, &b.RetryWait, &b.NeedsAttention); err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
 }

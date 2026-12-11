@@ -38,10 +38,28 @@ type App struct {
 	Decision     *decision.Service
 	Cases        *cases.Service
 	Build        string
+	now          func() time.Time
+	// SchedulerInterval is how often the background scheduler wakes up.
+	SchedulerInterval time.Duration
+}
+
+// SetClock replaces wall time across MailSync, the job queues and the
+// scheduler (the TARGETED clock seam).
+func (a *App) SetClock(now func() time.Time) {
+	a.now = now
+	a.Mail.SetClock(now)
+}
+
+func (a *App) enqueueRound(ctx context.Context, tx *sql.Tx, kind, roundID string) error {
+	priority := 100
+	if kind == mailsync.RoundBackfill {
+		priority = 60
+	}
+	return jobs.Enqueue(ctx, tx, mailsync.JobKind(kind), roundID, roundID, priority)
 }
 
 func New(db *store.DB, mailSource mailsync.MailSource, auth *mailsync.DeviceAuth, runner decision.RunnerConfig, build string) *App {
-	app := &App{DB: db, GraphAuth: auth, Build: build}
+	app := &App{DB: db, GraphAuth: auth, Build: build, now: time.Now, SchedulerInterval: 15 * time.Second}
 	app.Mail = mailsync.New(db, mailSource, func(ctx context.Context, tx *sql.Tx, itemID, fingerprint, exclusion string, headers []mailsync.Header) error {
 		if err := evidence.RecordObservationTx(ctx, tx, itemID, fingerprint, headers); err != nil {
 			return err
@@ -51,6 +69,7 @@ func New(db *store.DB, mailSource mailsync.MailSource, auth *mailsync.DeviceAuth
 		}
 		return jobs.Enqueue(ctx, tx, "evidence", itemID+":"+fingerprint, evidence.Input{ItemID: itemID, Fingerprint: fingerprint}, 50)
 	})
+	app.Mail.SetRoundQueue(app.enqueueRound)
 	app.Evidence = evidence.New(db, app.Mail)
 	app.Decision = &decision.Service{DB: db, Runner: runner, Evidence: app.loadDecisionEvidence}
 	app.Cases = cases.New(db, cases.Dependencies{
@@ -158,31 +177,71 @@ func (a *App) Workers(ctx context.Context) error {
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	errs := make(chan error, 4)
+	errs := make(chan error, 8)
 	var group sync.WaitGroup
-	group.Go(func() { errs <- jobs.Work(ctx, a.DB, "intake", a.runIntake) })
-	group.Go(func() { errs <- jobs.Work(ctx, a.DB, "evidence", a.runEvidence) })
-	group.Go(func() { errs <- jobs.Work(ctx, a.DB, "analysis", a.runAnalysis) })
-	group.Go(func() { errs <- jobs.Work(ctx, a.DB, "exclude", a.runExclusion) })
+	clock := jobs.WithClock(a.now)
+	rounds := jobs.WithTimeout(2 * time.Hour)
+	// Independent durable queues: Codex analysis slowness or failure never
+	// blocks mail sync, backfill, reconciliation or evidence fetch.
+	group.Go(func() { errs <- jobs.Work(ctx, a.DB, "intake", a.runRound, clock, rounds) })
+	group.Go(func() { errs <- jobs.Work(ctx, a.DB, "backfill", a.runRound, clock, rounds) })
+	group.Go(func() { errs <- jobs.Work(ctx, a.DB, "reconcile", a.runRound, clock, rounds) })
+	group.Go(func() { errs <- jobs.Work(ctx, a.DB, "evidence", a.runEvidence, clock) })
+	group.Go(func() { errs <- jobs.Work(ctx, a.DB, "analysis", a.runAnalysis, clock) })
+	group.Go(func() { errs <- jobs.Work(ctx, a.DB, "exclude", a.runExclusion, clock) })
+	group.Go(func() { errs <- a.schedule(ctx) })
 	err := <-errs
 	cancel()
 	group.Wait()
 	return err
 }
 
-func (a *App) QueueIntake(ctx context.Context, actor access.Actor) (mailsync.Round, error) {
-	return a.Mail.StartIntake(ctx, actor, func(ctx context.Context, tx *sql.Tx, roundID string) error {
-		return jobs.Enqueue(ctx, tx, "intake", roundID, roundID, 100)
-	})
+// schedule is the single-process background scheduler: poll ticks at the
+// configured interval and daily reconciliation, driven by the app clock.
+func (a *App) schedule(ctx context.Context) error {
+	ticker := time.NewTicker(a.SchedulerInterval)
+	defer ticker.Stop()
+	for {
+		// A transient scheduler error (for example a busy database) is
+		// retried on the next tick rather than stopping all workers.
+		_, _ = a.SchedulerTick(ctx)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
 }
 
-func (a *App) runIntake(ctx context.Context, job jobs.Job) error {
+// SchedulerTick runs one scheduler wake-up.
+func (a *App) SchedulerTick(ctx context.Context) (mailsync.TickResult, error) {
+	return a.Mail.Tick(ctx, a.enqueueRound)
+}
+
+// QueueIntake queues a manual poll round (deduplicated against an active one).
+func (a *App) QueueIntake(ctx context.Context, actor access.Actor) (mailsync.Round, error) {
+	return a.Mail.StartRound(ctx, actor, mailsync.RoundRequest{Kind: mailsync.RoundPoll}, a.enqueueRound)
+}
+
+// QueueRound queues a manual Backfill or Mail Reconciliation for a date range.
+func (a *App) QueueRound(ctx context.Context, actor access.Actor, kind string, start, end time.Time) (mailsync.Round, error) {
+	if kind != mailsync.RoundBackfill && kind != mailsync.RoundReconcile {
+		return mailsync.Round{}, mailsync.ErrInvalidRange
+	}
+	round, err := a.Mail.StartRound(ctx, actor, mailsync.RoundRequest{Kind: kind, Start: start, End: end}, a.enqueueRound)
+	if err == nil {
+		err = audit.Append(context.WithoutCancel(ctx), a.DB, audit.Record{Actor: actor.ID, Action: "manage", Scope: "mailbox", Resource: "mail-" + kind + "/" + round.ID, Outcome: "queued"})
+	}
+	return round, err
+}
+
+func (a *App) runRound(ctx context.Context, job jobs.Job) error {
 	var roundID string
 	if err := json.Unmarshal(job.Payload, &roundID); err != nil {
-		return errors.New("invalid stored intake job")
+		return errors.New("invalid stored mail round job")
 	}
 	_, err := a.Mail.RunIntake(ctx, access.System(), roundID)
-	return workerError(err, "intake failed")
+	return workerError(err, job.Kind+" failed")
 }
 
 func (a *App) runEvidence(ctx context.Context, job jobs.Job) error {
@@ -311,6 +370,9 @@ func workerError(err error, fallback string) error {
 	if err == nil {
 		return nil
 	}
+	if errors.Is(err, mailsync.ErrIntakeBusy) {
+		return jobs.Retry(err, 5*time.Second)
+	}
 	var failure *mailsync.Failure
 	if errors.As(err, &failure) {
 		if failure.Retryable() {
@@ -350,6 +412,20 @@ type Diagnosis struct {
 	Graph        GraphStatus          `json:"graph"`
 	Codex        decision.ProbeResult `json:"codex"`
 	Operator     access.Actor         `json:"operator"`
+	Sync         DoctorSync           `json:"sync"`
+}
+
+// DoctorSync is the CLI view of the sync schedule, per-folder checkpoint
+// health, open Sync Gaps and worker backlog (story 47).
+type DoctorSync struct {
+	SourceMode string                  `json:"source_mode"`
+	Schedule   mailsync.Settings       `json:"schedule"`
+	Folders    []mailsync.FolderHealth `json:"folders"`
+	OpenGaps   int                     `json:"open_gaps"`
+	Paused     string                  `json:"paused,omitempty"`
+	Incomplete bool                    `json:"data_may_be_incomplete"`
+	Warnings   []string                `json:"warnings"`
+	Backlog    []jobs.KindBacklog      `json:"backlog"`
 }
 
 func (a *App) Doctor(ctx context.Context, actor access.Actor) (Diagnosis, error) {
@@ -403,6 +479,12 @@ func (a *App) Doctor(ctx context.Context, actor access.Actor) (Diagnosis, error)
 			}
 		}
 	}
+	health, err := a.Health(ctx, actor)
+	if err != nil {
+		return Diagnosis{}, err
+	}
+	result.Sync = DoctorSync{SourceMode: health.Boundary.SourceMode, Schedule: health.Boundary.Settings, Folders: health.Sync.Folders,
+		OpenGaps: len(health.Sync.OpenGaps), Paused: health.Sync.Paused, Incomplete: health.Sync.Incomplete, Warnings: health.Sync.Warnings, Backlog: health.Backlog.Kinds}
 	result.Codex, err = a.Decision.Probe(ctx, actor)
 	return result, err
 }

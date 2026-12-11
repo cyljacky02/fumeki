@@ -74,6 +74,8 @@ func TestTARGETEDBlockedCodexDefersAnalysisAndIntakeContinues(t *testing.T) {
 	await(t, func() bool {
 		api.call("GET", "/intake", "", 200, &rounds)
 		api.call("GET", "/mail", "", 200, &items)
+		// A scheduled reconciliation may also run; count sync rounds only.
+		rounds = slices.DeleteFunc(rounds, func(r mailsync.Round) bool { return r.Kind == mailsync.RoundReconcile })
 		return len(rounds) == 2 && rounds[0].ID == round.ID && rounds[0].State == "complete" && len(items) == 2
 	})
 	if rounds[1].State != "complete" {

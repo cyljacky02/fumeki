@@ -204,7 +204,7 @@ try {
       $afterMod = ParseUtc $req.after_mod
       $afterKey = $afterMod.ToString('yyyyMMddHHmmssfffffff') + '|' + [string]$req.after_id
       $limit = [int]$req.limit
-      if ($limit -le 0 -or $limit -gt 100) { $limit = 50 }
+      if ($limit -le 0 -or $limit -gt 200) { $limit = 100 }
       $items = $folder.Items
       $items.Sort('[LastModificationTime]', $true)
       $keys = New-Object 'System.Collections.Generic.List[string]'

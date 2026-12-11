@@ -127,7 +127,7 @@ func (s *Service) process(ctx context.Context, actor access.Actor, action access
 			return err
 		}
 		now := time.Now().UTC().Format(time.RFC3339Nano)
-		logicalID, err := identify(ctx, tx, item, text, now)
+		logicalID, err := identify(ctx, tx, s.mail.ItemTx, item, text, now)
 		if err != nil {
 			return err
 		}

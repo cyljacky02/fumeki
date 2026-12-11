@@ -79,7 +79,8 @@ func readAttachments(ctx context.Context, tx *sql.Tx, revisionID string) ([]Atta
 }
 
 // ReadAttachment performs an authorized, audited, size-limited on-demand
-// read of one attachment of the item's current Evidence revision. It never
+// read of one attachment recorded on any Evidence revision of the item; the
+// bytes always come from the source's current copy. It never
 // executes or renders the content.
 func (s *Service) ReadAttachment(ctx context.Context, actor access.Actor, itemID, attachmentID string) (AttachmentContent, error) {
 	if err := s.check(ctx, actor, "read", itemID+"/attachments/"+attachmentID, true); err != nil {
@@ -98,7 +99,9 @@ func (s *Service) ReadAttachment(ctx context.Context, actor access.Actor, itemID
 		return AttachmentContent{}, err
 	}
 	record := func(outcome string, size int) error {
-		return s.db.Write(context.WithoutCancel(ctx), func(tx *sql.Tx) error {
+		// Record the read even if the client disconnects mid-download.
+		ctx := context.WithoutCancel(ctx)
+		return s.db.Write(ctx, func(tx *sql.Tx) error {
 			_, err := tx.ExecContext(ctx, `INSERT INTO evidence_attachment_reads(attachment_id,actor,outcome,size_bytes,recorded_at) VALUES(?,?,?,?,?)`, attachmentID, actor.ID, outcome, size, time.Now().UTC().Format(time.RFC3339Nano))
 			return err
 		})

@@ -172,6 +172,13 @@ func TestTARGETEDCOMRecurringSyncMoveAndReconcile(t *testing.T) {
 	if len(detail.Item.FolderIDs) != 0 || len(detail.Item.RemovedFolderIDs) != 1 || detail.Revision == nil || detail.Item.Candidate {
 		t.Fatalf("removed item = %+v", detail)
 	}
+	// A deletion is also detected by the next poll's ID comparison, without
+	// waiting for the daily reconciliation.
+	fake.Delete("00C")
+	h.clock.Advance(5 * time.Minute)
+	if p := h.waitRound(h.tick().Poll.ID, "complete"); p.Removed != 1 {
+		t.Fatalf("poll after deletion = %+v", p)
+	}
 	if gaps := h.health().Sync.OpenGaps; len(gaps) != 0 {
 		t.Fatalf("unexpected open gaps %+v", gaps)
 	}

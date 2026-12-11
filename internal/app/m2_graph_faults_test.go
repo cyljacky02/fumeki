@@ -229,3 +229,34 @@ func TestTARGETEDBackfillConcurrentWithPollOwnsNoCheckpoint(t *testing.T) {
 		t.Fatalf("items = %d, want 3 without duplicates", n)
 	}
 }
+
+// TARGETED (story 43 + scheduler liveness): a round whose job exhausts its
+// retries lands in needs_attention with a redacted reason, the round is
+// settled as blocked, and the next tick starts a fresh poll instead of
+// waiting forever behind the dead round.
+func TestTARGETEDExhaustedRetriesNeverStallPolling(t *testing.T) {
+	h, g := graphHarness(t)
+	g.Add(graphMail("A", "inbox", h.clock.Now().Add(-time.Hour)))
+	h.setScope(7, "inbox")
+	g.Faults = []*mailsynctest.Fault{{Match: "/messages/delta", Status: 503, Times: 1000}}
+	h.startWorkers()
+	first := h.tick().Poll
+	awaitFor(t, 20*time.Second, func() bool {
+		h.clock.Advance(20 * time.Minute)
+		return h.count(`SELECT count(*) FROM jobs WHERE kind='intake' AND job_key=? AND state='needs_attention'`, first.ID) == 1
+	})
+	var reason string
+	if err := h.db.Read.QueryRow(`SELECT reason FROM jobs WHERE job_key=?`, first.ID).Scan(&reason); err != nil || strings.Contains(reason, "private") || !strings.Contains(reason, "unavailable") {
+		t.Fatalf("exhausted job reason %q, %v", reason, err)
+	}
+	g.Faults = nil
+	h.clock.Advance(10 * time.Minute)
+	next := h.tick()
+	if r := h.waitRound(first.ID, "blocked"); r.Reason != "worker_gave_up" {
+		t.Fatalf("abandoned round = %+v", r)
+	}
+	if next.Poll == nil || next.Poll.ID == first.ID {
+		t.Fatalf("scheduler stayed behind the dead round: %+v", next)
+	}
+	h.waitRound(next.Poll.ID, "complete")
+}

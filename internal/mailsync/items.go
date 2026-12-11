@@ -259,8 +259,12 @@ type Body struct {
 	Attachments []AttachmentMeta
 }
 
-// FetchBody obtains exactly the version observed during intake. Evidence owns
-// body sanitization and persistence.
+// FetchBody reads the item's current body for the business fingerprint
+// observed at intake (stale fingerprints are rejected). The fingerprint
+// covers business metadata, not the body: a body-only edit with unchanged
+// metadata is not distinguished, because Graph change keys and COM
+// modification times also move on read/unread. Evidence owns body
+// sanitization and persistence.
 func (s *Service) FetchBody(ctx context.Context, actor access.Actor, id, fingerprint string, action access.Action) (Body, error) {
 	if action != "work" && action != "read" {
 		return Body{}, access.ErrDenied

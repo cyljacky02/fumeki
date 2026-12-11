@@ -125,9 +125,6 @@ func WithClock(now func() time.Time) Option { return func(o *options) { o.now = 
 // WithTimeout bounds one job run; the lease is renewed while it runs.
 func WithTimeout(d time.Duration) Option { return func(o *options) { o.timeout = d } }
 
-// WithPollInterval sets how often an idle worker looks for ready jobs.
-func WithPollInterval(d time.Duration) Option { return func(o *options) { o.poll = d } }
-
 const (
 	leaseDuration = 2 * time.Minute
 	maxAttempts   = 5

@@ -21,7 +21,7 @@ const (
 )
 
 var (
-	ErrInvalidRange   = errors.New("choose a date range of at most 90 days within the last 365 days, ending no later than now")
+	ErrInvalidRange   = errors.New("choose a date range of at most 90 days within the last 365 days, ending no later than one hour from now")
 	ErrFoldersBlocked = errors.New("every selected folder is blocked; fix the blocker and trigger a manual sync")
 	ErrSourceChanged  = errors.New("this data directory is bound to a different mail source (Classic Outlook COM vs Graph); switching sources on an existing data directory is not supported, use a new data directory")
 )
@@ -366,7 +366,7 @@ func (s *Service) runRound(ctx context.Context, roundID string) (Round, error) {
 	}
 	run := &roundRun{Round: r, cacheOK: true}
 	if err := s.checkCache(ctx, run); err != nil {
-		return s.finish(ctx, roundID, err)
+		return s.finish(ctx, roundID, s.settleFailure(ctx, roundID, err))
 	}
 	for {
 		complete, err := s.runPage(ctx, run)
@@ -374,9 +374,45 @@ func (s *Service) runRound(ctx context.Context, roundID string) (Round, error) {
 			continue
 		}
 		if err != nil || complete {
-			return s.finish(ctx, roundID, err)
+			return s.finish(ctx, roundID, s.settleFailure(ctx, roundID, err))
 		}
 	}
+}
+
+// settleFailure makes sure a failed run leaves a recorded round state: an
+// error that escaped without one (a database error mid-page) is recorded as
+// retry_wait so the round never looks active forever.
+func (s *Service) settleFailure(ctx context.Context, roundID string, err error) error {
+	if err == nil || ctx.Err() != nil {
+		return err
+	}
+	current, readErr := readRound(ctx, s.db.Read, roundID)
+	if readErr != nil || current.State != "running" {
+		return err
+	}
+	return s.pageFailure(ctx, roundID, err)
+}
+
+// AbandonRound records a round whose worker gave up (retries exhausted or a
+// non-retryable worker error) as blocked, so the scheduler can start a new
+// one. It is a no-op for rounds that already settled.
+func (s *Service) AbandonRound(ctx context.Context, roundID, reason string) error {
+	return s.db.Write(ctx, func(tx *sql.Tx) error {
+		current, err := readRound(ctx, tx, roundID)
+		if err != nil {
+			return err
+		}
+		switch current.State {
+		case "queued", "running", "retry_wait":
+			return s.recordRound(ctx, tx, roundID, "blocked", reason, time.Time{})
+		}
+		return nil
+	})
+}
+
+// ActiveRounds lists rounds that are queued, running or waiting to retry.
+func (s *Service) ActiveRounds(ctx context.Context) ([]Round, error) {
+	return s.rounds(ctx, ` WHERE e.state IN ('queued','running','retry_wait')`, 500)
 }
 
 func (s *Service) finish(ctx context.Context, roundID string, err error) (Round, error) {
@@ -545,10 +581,20 @@ func (s *Service) excludeOrphansTx(ctx context.Context, tx *sql.Tx, r *roundRun)
 
 // refreshWindowState marks memberships whose email aged out of the rolling
 // window as outside_window. Ageing out is never a removal and opens no gap.
+//
+// The event time is the later of received and sent time: Sent Items cannot
+// be told apart from other folders by opaque ID, and a sent item's received
+// time equals its sent time. Explicit Backfill ranges count as inside.
 func (s *Service) refreshWindowState(ctx context.Context, tx *sql.Tx, scope Scope, folder string) error {
-	start := timestamp(s.Now().AddDate(0, 0, -scope.Days))
-	_, err := tx.ExecContext(ctx, `UPDATE mail_folder_memberships SET window_state=CASE WHEN
-		(SELECT max(received_at,sent_at) FROM mailbox_items WHERE id=item_id) < ? THEN 'outside_window' ELSE 'in_window' END WHERE folder_id=?`, start, folder)
+	inside := `t >= ?`
+	args := []any{timestamp(s.Now().AddDate(0, 0, -scope.Days))}
+	for _, r := range scope.Backfills {
+		inside += ` OR (t >= ? AND t <= ?)`
+		args = append(args, timestamp(r.Start), timestamp(r.End))
+	}
+	args = append(args, folder)
+	_, err := tx.ExecContext(ctx, `UPDATE mail_folder_memberships SET window_state=(SELECT CASE WHEN `+inside+` THEN 'in_window' ELSE 'outside_window' END
+		FROM (SELECT max(received_at,sent_at) AS t FROM mailbox_items WHERE id=item_id)) WHERE folder_id=?`, args...)
 	return err
 }
 
@@ -643,7 +689,11 @@ func (s *Service) folderFailure(ctx context.Context, r *roundRun, folder string,
 			return err
 		}
 		kind := "folder_unavailable"
-		if failure.Kind == FailureDenied {
+		switch {
+		case r.Kind == RoundReconcile:
+			// Only a later successful reconciliation may close this gap.
+			kind = "reconcile_unresolved"
+		case failure.Kind == FailureDenied:
 			kind = "permission_denied"
 		}
 		if pollClass(r.Kind) {
@@ -671,8 +721,13 @@ func (s *Service) pageFailure(ctx context.Context, roundID string, cause error) 
 		cause = &safe
 	case errors.Is(cause, ErrSourceChanged):
 		reason = "source_changed"
-	case !errors.Is(cause, ErrMailboxChanged):
-		return cause
+	case errors.Is(cause, ErrMailboxChanged):
+	case ctx.Err() != nil:
+		return cause // shutdown: startup recovery requeues the round
+	default:
+		// Any other error (for example a database error) must not leave the
+		// round looking active forever; the worker retries it.
+		reason, state = "internal_error", "retry_wait"
 	}
 	if err := s.db.Write(ctx, func(tx *sql.Tx) error { return s.recordRound(ctx, tx, roundID, state, reason, retry) }); err != nil {
 		return err

@@ -77,12 +77,22 @@ Before the run, start `mailops serve` with `-source outlook-com` on a new build.
 | 1 | Move one test-irrelevant email between two selected folders in Outlook | one Mailbox Item; Mail detail shows the new folder and "Removed from" the old one; record whether EntryID changed |
 | 2 | Mark an email read during a poll | no new evidence job; nothing skipped |
 | 3 | Switch Outlook to Work Offline and back | `outlook_cache_unsynced` gap opens, then resolves after reconnect and reconciliation; record `ExchangeConnectionMode` values |
-| 4 | Download one small attachment | bytes match; `PropertyAccessor` read of `PR_ATTACH_DATA_BIN` works on the store |
+| 4 | Download one small (<4 KB) and one larger (~1 MB) attachment | bytes match; the small one uses `PropertyAccessor`, the larger one `SaveAsFile` into `attachment-scratch`, which is empty afterwards |
 | 5 | Leave MailOps running ≥ 30 min; send yourself a mail | new mail appears automatically within one poll interval |
 | 6 | Reconcile now | `matched` = folder count in the window, `missing=0`, `unresolved=0` |
 | 7 | Backfill an older week | older mail appears; the checkpoint is unchanged in Health |
 | 8 | Close Outlook for one poll, then reopen it | round `retry_wait`, then `complete` without restarting MailOps |
 | 9 | Restart MailOps | checkpoints and gaps persist; the next poll is incremental |
+| 10 | Time the first Sync Baseline of the largest selected folder | completes without 45-second COM timeouts; record item count and duration |
+
+## Decisions and known limits (this branch)
+
+- **Body-only edits.** The business fingerprint covers business metadata, not the body. Graph change keys and COM modification times also move on read/unread, so a body-only edit with unchanged metadata does not produce a new Evidence revision.
+- **Event time for window state.** Window state uses the later of received and sent time for every folder, because opaque folder IDs cannot identify Sent Items. Backfill ranges count as inside the window.
+- **Re-authentication.** After a `401`, automatic polling stays paused until the operator signs in again and presses **Sync now** (or calls `POST /intake`). It does not resume by itself.
+- **Abandoned rounds.** A round whose job reaches `needs_attention` (for example after retries are exhausted) is settled as `blocked`/`worker_gave_up` on the next scheduler tick or manual sync. Polling therefore never stalls behind a dead round.
+- **Scheduled reconciliation cadence.** The cadence counts only scheduled full reconciliations. Targeted or manual reconciliations do not postpone it.
+- **Script check on Windows PowerShell 5.1.** `TestTARGETEDRealCOMScriptAgainstMockObjectModel` runs the real script against `testdata/mockcom.ps1`. CI runs it with `powershell.exe` 5.1 on `windows-latest` and with `pwsh` 7 on Linux and macOS. It found and fixed a culture-dependent date-parsing bug.
 
 LIVE (Graph Delta) stays **BLOCKED** until IT approves a delegated `Mail.Read` client. Items that need tenant verification:
 

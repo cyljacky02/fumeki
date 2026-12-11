@@ -41,11 +41,7 @@ func (s *Service) reconcilePage(ctx context.Context, r *roundRun, pc pageContext
 	if err != nil {
 		return err
 	}
-	ws, we, cutoff := timestamp(r.WindowStart), timestamp(r.WindowEnd), timestamp(r.CutoffAt)
-	local, err := s.stringSet(ctx, `SELECT m.immutable_id FROM mail_folder_memberships f JOIN mailbox_items m ON m.id=f.item_id
-		WHERE f.folder_id=? AND f.removed_at='' AND m.tenant_id=? AND m.mailbox_id=? AND f.last_seen_at<=?
-		AND ((m.received_at>=? AND m.received_at<=?) OR (m.sent_at>=? AND m.sent_at<=?))`,
-		p.folder, pc.mailbox.TenantID, pc.mailbox.ID, cutoff, ws, we, ws, we)
+	local, err := s.activeInWindow(ctx, pc.mailbox, p.folder, r.WindowStart, r.WindowEnd, r.CutoffAt)
 	if err != nil {
 		return err
 	}
@@ -129,6 +125,17 @@ func (s *Service) reconcilePage(ctx context.Context, r *roundRun, pc pageContext
 		return s.resolveGapsTx(ctx, tx, r, p.folder, []string{"rebaseline_410", "offline_unverifiable", "reconcile_unresolved", "filter_cap", "outlook_cache_unsynced"},
 			&coverWindow{Range: Range{Start: r.WindowStart, End: r.WindowEnd}, cutoff: r.CutoffAt, full: full})
 	})
+}
+
+// activeInWindow lists source IDs with an active membership in folder whose
+// event time falls in [start,end] and that were last seen no later than
+// cutoff (an item observed after the cutoff demonstrably still exists).
+func (s *Service) activeInWindow(ctx context.Context, mailbox Mailbox, folder string, start, end, cutoff time.Time) (map[string]bool, error) {
+	ws, we := timestamp(start), timestamp(end)
+	return s.stringSet(ctx, `SELECT m.immutable_id FROM mail_folder_memberships f JOIN mailbox_items m ON m.id=f.item_id
+		WHERE f.folder_id=? AND f.removed_at='' AND m.tenant_id=? AND m.mailbox_id=? AND f.last_seen_at<=?
+		AND ((m.received_at>=? AND m.received_at<=?) OR (m.sent_at>=? AND m.sent_at<=?))`,
+		folder, mailbox.TenantID, mailbox.ID, timestamp(cutoff), ws, we, ws, we)
 }
 
 func (s *Service) stringSet(ctx context.Context, query string, args ...any) (map[string]bool, error) {

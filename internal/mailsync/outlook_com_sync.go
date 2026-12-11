@@ -86,7 +86,7 @@ func (o *OutlookCOM) scan(ctx context.Context, expected Mailbox, folder, cursor 
 	if err != nil {
 		return changePage{}, err
 	}
-	req := outlookRequest{Op: "sync", FolderID: folder, Start: start.UTC().Format(time.RFC3339Nano), AfterMod: c.mod.Format(time.RFC3339Nano), AfterID: c.id, Limit: 50}
+	req := outlookRequest{Op: "sync", FolderID: folder, Start: start.UTC().Format(time.RFC3339Nano), AfterMod: c.mod.Format(time.RFC3339Nano), AfterID: c.id, Limit: 100}
 	if !end.IsZero() {
 		req.End = end.UTC().Format(time.RFC3339Nano)
 	}
@@ -285,6 +285,9 @@ func (o *OutlookCOM) cacheState(ctx context.Context) (bool, string, error) {
 	}
 	if mode, bad := unsyncedConnectionModes[resp.ConnectionMode]; bad {
 		return false, mode, nil
+	}
+	if resp.ConnectionMode < 0 {
+		return false, "connection_state_unreadable", nil // fail closed
 	}
 	return true, "connected", nil
 }

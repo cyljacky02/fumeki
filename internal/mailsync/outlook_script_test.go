@@ -84,9 +84,9 @@ func TestTARGETEDRealCOMScriptAgainstMockObjectModel(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	ts := func(d time.Duration) string { return now.Add(d).Format(time.RFC3339) }
 	state := &mockCOMState{StoreID: "00STORE", ConnectionMode: 300, Folders: []map[string]any{{"id": "00F1", "name": "Inbox"}}}
-	for i := range 55 {
+	for i := range 110 {
 		state.Items = append(state.Items, &mockCOMItem{ID: fmt.Sprintf("00I%03d", i), Folder: "00F1", Subject: fmt.Sprintf("Item %d", i), Sender: "s@example.invalid",
-			MessageID: fmt.Sprintf("<i%d@example.invalid>", i), ChangeKey: "k1", Received: ts(-time.Hour), Sent: ts(-time.Hour), Modified: ts(time.Duration(i-60) * time.Minute), Body: "body"})
+			MessageID: fmt.Sprintf("<i%d@example.invalid>", i), ChangeKey: "k1", Received: ts(-time.Hour), Sent: ts(-time.Hour), Modified: ts(time.Duration(i-200) * time.Minute), Body: "body"})
 	}
 	large := bytes.Repeat([]byte("0123456789"), 2000) // 20 KB: beyond PropertyAccessor
 	state.Items[0].Attachments = []mockCOMAttach{
@@ -163,7 +163,7 @@ func TestTARGETEDRealCOMScriptAgainstMockObjectModel(t *testing.T) {
 		}
 		cursor = page.Next
 	}
-	if pages != 2 || len(seen) != 56 || seen["00NEW"] != 1 || seen["00I002"] != 2 || seen["00OLD"] != 0 || seen["00APPT"] != 0 {
+	if pages != 2 || len(seen) != 111 || seen["00NEW"] != 1 || seen["00I002"] != 2 || seen["00OLD"] != 0 || seen["00APPT"] != 0 {
 		t.Fatalf("pages=%d seen=%d new=%d modified=%d old=%d appt=%d", pages, len(seen), seen["00NEW"], seen["00I002"], seen["00OLD"], seen["00APPT"])
 	}
 	// The next round resumes after the committed watermark minus overlap.
@@ -174,7 +174,7 @@ func TestTARGETEDRealCOMScriptAgainstMockObjectModel(t *testing.T) {
 	}
 
 	refs, _, err := o.enumerate(ctx, m, "00F1", windowStart, now.Add(time.Hour), "")
-	if err != nil || len(refs) != 56 {
+	if err != nil || len(refs) != 111 {
 		t.Fatalf("enumeration = %d refs, %v", len(refs), err)
 	}
 	if msg, err := o.item(ctx, m, "00NEW"); err != nil || msg.ParentFolderID != "00F1" || msg.InternetMessageID != "<new@example.invalid>" {

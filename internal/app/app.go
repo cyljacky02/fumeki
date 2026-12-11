@@ -224,11 +224,49 @@ func (a *App) schedule(ctx context.Context) error {
 
 // SchedulerTick runs one scheduler wake-up.
 func (a *App) SchedulerTick(ctx context.Context) (mailsync.TickResult, error) {
+	if err := a.settleAbandonedRounds(ctx); err != nil {
+		return mailsync.TickResult{}, err
+	}
 	return a.Mail.Tick(ctx, a.enqueueRound)
+}
+
+// settleAbandonedRounds blocks active rounds whose durable job will never
+// run again (needs_attention, or missing), so automatic polling is never
+// stuck behind a dead round. An operator requeue of the job is unnecessary:
+// the scheduler or a manual sync starts a fresh round.
+func (a *App) settleAbandonedRounds(ctx context.Context) error {
+	active, err := a.Mail.ActiveRounds(ctx)
+	if err != nil {
+		return err
+	}
+	for _, r := range active {
+		var state, reason string
+		err := a.DB.Read.QueryRowContext(ctx, `SELECT state,reason FROM jobs WHERE kind=? AND job_key=?`, mailsync.JobKind(r.Kind), r.ID).Scan(&state, &reason)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			if r.Trigger == "manual" && r.QueuedAt.After(a.now().Add(-time.Minute)) {
+				continue // a synchronous caller may still be running it
+			}
+			reason = "worker_job_missing"
+		case err != nil:
+			return err
+		case state == "needs_attention":
+			reason = "worker_gave_up"
+		default:
+			continue
+		}
+		if err := a.Mail.AbandonRound(ctx, r.ID, reason); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // QueueIntake queues a manual poll round (deduplicated against an active one).
 func (a *App) QueueIntake(ctx context.Context, actor access.Actor) (mailsync.Round, error) {
+	if err := a.settleAbandonedRounds(ctx); err != nil {
+		return mailsync.Round{}, err
+	}
 	return a.Mail.StartRound(ctx, actor, mailsync.RoundRequest{Kind: mailsync.RoundPoll}, a.enqueueRound)
 }
 
@@ -236,6 +274,9 @@ func (a *App) QueueIntake(ctx context.Context, actor access.Actor) (mailsync.Rou
 func (a *App) QueueRound(ctx context.Context, actor access.Actor, kind string, start, end time.Time) (mailsync.Round, error) {
 	if kind != mailsync.RoundBackfill && kind != mailsync.RoundReconcile {
 		return mailsync.Round{}, mailsync.ErrInvalidRange
+	}
+	if err := a.settleAbandonedRounds(ctx); err != nil {
+		return mailsync.Round{}, err
 	}
 	round, err := a.Mail.StartRound(ctx, actor, mailsync.RoundRequest{Kind: kind, Start: start, End: end}, a.enqueueRound)
 	if err == nil {

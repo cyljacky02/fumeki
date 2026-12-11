@@ -47,7 +47,11 @@ func normalizedTextDigest(text string) string {
 // digest under the same identity is kept separate as collision_review. A new
 // Evidence revision of an existing Mailbox Item never re-splits its Logical
 // Email.
-func identify(ctx context.Context, tx *sql.Tx, item mailsync.Item, text string, recorded string) (string, error) {
+// itemLookup reads a Mailbox Item through MailSync's entry point; Evidence
+// never queries MailSync tables directly (ADR 0006, ADR 0008).
+type itemLookup func(ctx context.Context, tx *sql.Tx, id string) (mailsync.Item, error)
+
+func identify(ctx context.Context, tx *sql.Tx, lookup itemLookup, item mailsync.Item, text string, recorded string) (string, error) {
 	var id string
 	err := tx.QueryRowContext(ctx, `SELECT logical_email_id FROM evidence_revisions WHERE item_id=? ORDER BY recorded_at DESC LIMIT 1`, item.ID).Scan(&id)
 	if err == nil {
@@ -71,18 +75,17 @@ func identify(ctx context.Context, tx *sql.Tx, item mailsync.Item, text string, 
 	sent := item.SentAt.UTC()
 	// Compare against the evidence behind every Logical Email with this
 	// Message-ID, so identity never depends on how an older key was built.
-	rows, err := tx.QueryContext(ctx, `SELECT l.id,l.text_digest,m.sender,m.sent_at,r.body_text FROM logical_emails l
+	rows, err := tx.QueryContext(ctx, `SELECT l.id,l.text_digest,r.item_id,r.body_text FROM logical_emails l
 		JOIN evidence_revisions r ON r.id=(SELECT id FROM evidence_revisions WHERE logical_email_id=l.id ORDER BY recorded_at LIMIT 1)
-		JOIN mailbox_items m ON m.id=r.item_id
 		WHERE l.tenant_id=? AND l.mailbox_id=? AND l.message_id=? AND l.identity_state<>'pending_identity' ORDER BY l.recorded_at,l.id`, item.Mailbox.TenantID, item.Mailbox.ID, messageID)
 	if err != nil {
 		return "", err
 	}
-	type candidate struct{ id, digest, sender, sent, text string }
+	type candidate struct{ id, digest, itemID, text string }
 	var candidates []candidate
 	for rows.Next() {
 		var c candidate
-		if err := rows.Scan(&c.id, &c.digest, &c.sender, &c.sent, &c.text); err != nil {
+		if err := rows.Scan(&c.id, &c.digest, &c.itemID, &c.text); err != nil {
 			rows.Close()
 			return "", err
 		}
@@ -92,12 +95,15 @@ func identify(ctx context.Context, tx *sql.Tx, item mailsync.Item, text string, 
 		return "", err
 	}
 	for _, c := range candidates {
-		other, err := mail.ParseAddress(c.sender)
-		otherSent, _ := time.Parse(time.RFC3339Nano, c.sent)
+		copyItem, err := lookup(ctx, tx, c.itemID)
+		if err != nil {
+			return "", err
+		}
+		other, err := mail.ParseAddress(copyItem.Sender)
 		if c.digest == "" {
 			c.digest = normalizedTextDigest(c.text)
 		}
-		if err == nil && strings.EqualFold(lowerDomain(other.Address), senderKey) && otherSent.Equal(sent) && c.digest == digest {
+		if err == nil && strings.EqualFold(lowerDomain(other.Address), senderKey) && copyItem.SentAt.Equal(sent) && c.digest == digest {
 			return c.id, nil
 		}
 	}

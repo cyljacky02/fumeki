@@ -63,6 +63,16 @@ func (s *Service) pollPage(ctx context.Context, r *roundRun, pc pageContext) err
 	if err != nil {
 		return s.folderFailure(ctx, r, p.folder, err)
 	}
+	// Graph reports removals as @removed tombstones. A COM watermark scan
+	// cannot see deletions, so the final page compares the folder's current
+	// ID set (Table enumeration) with active local memberships (story 9).
+	if page.Final != "" && !pc.src.stableIDs() {
+		gone, err := s.vanished(ctx, r, pc)
+		if err != nil {
+			return s.folderFailure(ctx, r, p.folder, err)
+		}
+		page.Removed = append(page.Removed, gone...)
+	}
 	err = s.db.Write(ctx, func(tx *sql.Tx) error {
 		current, err := readCheckpoint(ctx, tx, r.ScopeID, p.folder)
 		if err != nil {
@@ -118,6 +128,31 @@ func (s *Service) pollPage(ctx context.Context, r *roundRun, pc pageContext) err
 		return s.supersedeFolder(ctx, r, p.folder)
 	}
 	return err
+}
+
+// vanished lists source IDs that are active locally in the folder's window
+// but no longer present in the source folder.
+func (s *Service) vanished(ctx context.Context, r *roundRun, pc pageContext) ([]string, error) {
+	end := s.Now()
+	refs, _, err := pc.src.enumerate(ctx, pc.mailbox, pc.progress.folder, r.WindowStart, end, "")
+	if err != nil {
+		return nil, err
+	}
+	present := make(map[string]bool, len(refs))
+	for _, ref := range refs {
+		present[ref.ID] = true
+	}
+	local, err := s.activeInWindow(ctx, pc.mailbox, pc.progress.folder, r.WindowStart, end, r.CutoffAt)
+	if err != nil {
+		return nil, err
+	}
+	var gone []string
+	for id := range local {
+		if !present[id] {
+			gone = append(gone, id)
+		}
+	}
+	return gone, nil
 }
 
 // supersedeFolder retires an in-flight folder page from an older generation

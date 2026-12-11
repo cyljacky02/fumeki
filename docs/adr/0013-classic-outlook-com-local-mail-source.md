@@ -50,8 +50,12 @@ Issue #22 (review items P1–P3) needs four Classic Outlook COM rules. The Windo
   - The modes `100/200/300/400` (offline or disconnected), `500` (headers only) and `Offline=true` open an open-ended `outlook_cache_unsynced` Sync Gap per folder. The round still reads the cache.
   - After reconnecting, items synchronised while Outlook was offline can carry modification times behind the committed watermark. So the first successful connected poll does not close the gap itself. Instead it enqueues a reconciliation, and the gap closes only when that independent reconciliation covers it with zero unresolved differences.
 - **Attachment bytes (P3).**
-  - Bytes are read in memory from `PR_ATTACH_DATA_BIN` (`0x37010102`) through `PropertyAccessor`. Only file attachments (`Type=1`) are read, and both `Attachment.Size` and the byte length are checked against the 8 MiB cap.
-  - `SaveAsFile` is never used, so no temporary file is written.
-  - The spike must confirm that `PropertyAccessor` can read large binary properties on the operator's store. If it cannot, the fallback is a private per-request directory under the data directory, deleted after streaming and swept on startup, as specified in #22. That fallback is not implemented.
+  - Only file attachments (`Type=1`) are read, and `Attachment.Size` is checked against the 8 MiB cap before any read.
+  - Attachments of at most 4,000 bytes are read in memory from `PR_ATTACH_DATA_BIN` (`0x37010102`) through `PropertyAccessor`.
+  - Larger attachments use `Attachment.SaveAsFile`, because independent sources report that `PropertyAccessor` cannot read binary properties above about 4 KB (add-in-express "PropertyAccessor limitations"; Stack Overflow #40164807). For each request, MailOps creates a private directory under `<data dir>/attachment-scratch`. The script checks the saved file's length against the cap, reads the file and deletes it in a `finally` block. MailOps then removes the per-request directory and sweeps the scratch directory at startup.
+  - The mail item itself is never modified.
+- **Removals during polls.** A watermark scan cannot see deletions. So the final page of each folder in a COM poll also runs the `Table` ID enumeration, and active local memberships that are missing from the source are marked removed. Reconciliation still enumerates independently and, unlike polls, also fetches missing items.
+- **Fail closed on unreadable state.** An unreadable `ExchangeConnectionMode` (`-1`) is treated as unsynced.
+- **Page size.** A `sync` page returns up to 100 items. Each page re-reads every item modified after the watermark, so the first Sync Baseline of a very large folder is roughly quadratic in its size. This is a LIVE performance check.
 
 Pending LIVE (Local Classic Outlook) checks are listed in `docs/m2-evidence.md`.

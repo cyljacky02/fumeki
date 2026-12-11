@@ -70,7 +70,9 @@ func (s *Service) Tick(ctx context.Context, enqueue EnqueueRoundFunc) (TickResul
 			return out, err
 		}
 	}
-	lastReconcile, err := s.rounds(ctx, ` WHERE r.scope_id=? AND r.kind='reconcile'`, 1, scope.ID)
+	// Targeted reconciliations (one folder after a 410, a narrow manual
+	// range) never postpone the full scheduled one.
+	lastReconcile, err := s.rounds(ctx, ` WHERE r.scope_id=? AND r.kind='reconcile' AND r.trigger='schedule'`, 1, scope.ID)
 	if err != nil {
 		return out, err
 	}
@@ -166,7 +168,7 @@ func (s *Service) Health(ctx context.Context, actor access.Actor) (SyncHealth, e
 	if out.OpenGaps, err = s.gaps(ctx, ` WHERE g.scope_id=? AND x.gap_id IS NULL`, scope.ID); err != nil {
 		return out, err
 	}
-	coveredTo := now
+	coveredTo, unsynced := now, false
 	for _, folder := range scope.FolderIDs {
 		f := FolderHealth{FolderID: folder, State: "baseline_pending", Stale: true}
 		var baseline, last string
@@ -183,7 +185,7 @@ func (s *Service) Health(ctx context.Context, actor access.Actor) (SyncHealth, e
 			f.Stale = now.Sub(t) > 3*settings.Poll()
 			coveredTo = minTime(coveredTo, t)
 		} else {
-			coveredTo = now
+			unsynced = true
 		}
 		for _, g := range out.OpenGaps {
 			if g.FolderID == folder {
@@ -224,7 +226,7 @@ func (s *Service) Health(ctx context.Context, actor access.Actor) (SyncHealth, e
 		out.Warnings = append(out.Warnings, "open Sync Gaps exist")
 	}
 	start := out.Boundary.WindowStart
-	if !coveredTo.After(start) {
+	if unsynced || !coveredTo.After(start) {
 		coveredTo = now
 	}
 	if out.Coverage, err = s.coverage(ctx, Mailbox{}, Range{Start: start, End: coveredTo}, now); err != nil {

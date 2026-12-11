@@ -106,6 +106,10 @@ func allowedGraphURL(u *url.URL) bool {
 	if u == nil || u.Scheme != "https" || u.Host != "graph.microsoft.com" || u.User != nil || u.Opaque != "" || u.Fragment != "" {
 		return false
 	}
+	// $expand could pull attachment bytes or other content into any read.
+	if u.Query().Has("$expand") {
+		return false
+	}
 	parts := strings.Split(u.EscapedPath(), "/")
 	if len(parts) < 4 || parts[0] != "" || parts[1] != "v1.0" || parts[2] != "me" {
 		return false

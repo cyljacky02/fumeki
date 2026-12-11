@@ -12,7 +12,7 @@ Status as of 2026-12-11, branch `cyljacky02/m2-reliable-mail-per-folder-delta-ch
 | A02 Sync Baseline, recurring delta / watermark poll, Backfill, ID-set reconciliation | TARGETED | PASS (local macOS, `go test -race ./...`) | `TestTARGETEDCOMRecurringSyncMoveAndReconcile`, `TestTARGETEDCOMBackfillAgeingCacheAndUnavailability`, `TestTARGETEDGraphDeltaAtomicityMoveAndReconcile` |
 | A03 replay, dedup, atomic checkpoints, edge cases | TARGETED | PASS (local), **except story 23 for body-only edits** (P04b owner decision) | see the A03 table |
 | A05 failures, backoff, rebaseline, independent processing | TARGETED | PASS (local) | see A05 table |
-| Cross-platform CI (Windows, Linux `-race`, macOS `-race`, container smoke, UI) | TARGETED | **PENDING on the review-fix head** (see the review follow-up section) | Last fully green run [48767792241](https://github.com/cyljacky02/fumeki/actions/runs/48767792241) was at `7ff6ceb`, before the P01–P09 fixes. On the Windows runner the real COM script test runs under `powershell.exe` 5.1; locally it is skipped unless `pwsh` is installed. |
+| Cross-platform CI (Windows, Linux `-race`, macOS `-race`, container smoke, UI) | TARGETED | PASS | PR #23 run [48822337975](https://github.com/cyljacky02/fumeki/actions/runs/48822337975) at `5a8df32` (all P01–P09 and final-review fixes): all 5 jobs passed. On the Windows runner the real COM script test runs under `powershell.exe` 5.1. |
 | A02/A03/A05 on real mailbox mail | LIVE (Local Classic Outlook) | **PENDING**: operator Windows host | spike and checklist below |
 | A02/A03/A05 on real mailbox mail | LIVE (Graph Delta) | **BLOCKED** | tenant Admin Consent for `Mail.Read` (2026-12-11) |
 

@@ -126,18 +126,18 @@ type Boundary struct {
 // SyncHealth separates Sync Freshness & Completeness from the Observation
 // Boundary. The Processing Backlog is composed by the app from job queues.
 type SyncHealth struct {
-	Folders         []FolderHealth `json:"folders"`
-	OpenGaps        []Gap          `json:"open_gaps"`
+	Folders  []FolderHealth `json:"folders"`
+	OpenGaps []Gap          `json:"open_gaps"`
 	// HistoricalGaps are unresolved gaps entirely before the current
 	// rolling window: still uncertain history, not a current-boundary alert.
-	HistoricalGaps []Gap `json:"historical_gaps"`
-	RecentRounds    []Round        `json:"recent_rounds"`
-	LatestReconcile *Round         `json:"latest_reconcile"`
-	Coverage        Coverage       `json:"coverage"`
-	Paused          string         `json:"paused,omitempty"`
-	Incomplete      bool           `json:"data_may_be_incomplete"`
-	Warnings        []string       `json:"warnings"`
-	Boundary        Boundary       `json:"-"`
+	HistoricalGaps  []Gap    `json:"historical_gaps"`
+	RecentRounds    []Round  `json:"recent_rounds"`
+	LatestReconcile *Round   `json:"latest_reconcile"`
+	Coverage        Coverage `json:"coverage"`
+	Paused          string   `json:"paused,omitempty"`
+	Incomplete      bool     `json:"data_may_be_incomplete"`
+	Warnings        []string `json:"warnings"`
+	Boundary        Boundary `json:"-"`
 }
 
 const unobservableNote = "Only mail in the selected folders of this mailbox is observable. Replies sent privately from other mailboxes or outside these folders are never observed, so a missing reply is not proof that none was sent."

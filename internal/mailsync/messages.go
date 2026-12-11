@@ -9,7 +9,7 @@ import (
 
 const foldersPath = "/v1.0/me/mailFolders"
 
-const metadataFields = "id,changeKey,subject,from,sender,internetMessageId,internetMessageHeaders,webLink,sentDateTime,receivedDateTime,isDraft"
+const metadataFields = "id,changeKey,subject,from,sender,internetMessageId,internetMessageHeaders,webLink,sentDateTime,receivedDateTime,isDraft,hasAttachments"
 
 type graphMessage struct {
 	ID                string       `json:"id"`
@@ -23,7 +23,12 @@ type graphMessage struct {
 	Sent              string       `json:"sentDateTime"`
 	Received          string       `json:"receivedDateTime"`
 	IsDraft           bool         `json:"isDraft"`
-	Body              *struct {
+	HasAttachments    bool         `json:"hasAttachments"`
+	Removed           *struct {
+		Reason string `json:"reason"`
+	} `json:"@removed,omitempty"`
+	Attachments []AttachmentMeta `json:"-"`
+	Body        *struct {
 		ContentType string `json:"contentType"`
 		Content     string `json:"content"`
 	} `json:"body"`
@@ -137,7 +142,7 @@ func (g *Graph) messages(ctx context.Context, mailbox Mailbox, folder string, st
 func (g *Graph) messageBody(ctx context.Context, mailbox Mailbox, folder, id string) (graphMessage, error) {
 	var msg graphMessage
 	path := foldersPath + "/" + escapeGraphID(folder) + "/messages/" + escapeGraphID(id)
-	target := graphURL(path, url.Values{"$select": {"id,changeKey,parentFolderId,internetMessageHeaders,body"}})
+	target := graphURL(path, url.Values{"$select": {"id,changeKey,parentFolderId,internetMessageHeaders,body,hasAttachments"}})
 	if err := g.get(ctx, target, mailbox, &msg); err != nil {
 		return graphMessage{}, err
 	}
@@ -146,6 +151,13 @@ func (g *Graph) messageBody(ctx context.Context, mailbox Mailbox, folder, id str
 	}
 	if msg.ID != id || msg.Body == nil || msg.ChangeKey == "" {
 		return graphMessage{}, &Failure{Kind: FailureInvalid}
+	}
+	if msg.HasAttachments {
+		attachments, err := g.attachmentList(ctx, mailbox, path)
+		if err != nil {
+			return graphMessage{}, err
+		}
+		msg.Attachments = attachments
 	}
 	return msg, nil
 }

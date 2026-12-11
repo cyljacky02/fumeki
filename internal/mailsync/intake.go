@@ -4,26 +4,92 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/cyljacky02/fumeki/internal/access"
 )
 
-const roundSelect = `SELECT r.id,r.scope_id,r.window_start,r.window_end,e.state,e.reason,e.retry_at,
-  coalesce((SELECT sum(p.pages) FROM mail_folder_progress p WHERE p.round_id=r.id),0),
-  coalesce((SELECT sum(p.items) FROM mail_folder_progress p WHERE p.round_id=r.id),0)
-  FROM mail_intake_rounds r JOIN mail_intake_events e ON e.seq=(SELECT seq FROM mail_intake_events WHERE round_id=r.id ORDER BY seq DESC LIMIT 1)`
+// Round kinds. Only poll-class rounds (poll, baseline) own and advance a
+// folder's Sync Checkpoint (Q73); backfill and reconcile write items,
+// memberships and Sync Gaps idempotently and never touch the checkpoint.
+const (
+	RoundPoll      = "poll"
+	RoundBaseline  = "baseline"
+	RoundBackfill  = "backfill"
+	RoundReconcile = "reconcile"
+)
+
+var (
+	ErrInvalidRange   = errors.New("choose a date range of at most 90 days within the last 365 days, ending no later than now")
+	ErrFoldersBlocked = errors.New("every selected folder is blocked; fix the blocker and trigger a manual sync")
+	ErrSourceChanged  = errors.New("this data directory is bound to a different mail source (Classic Outlook COM vs Graph); switching sources on an existing data directory is not supported, use a new data directory")
+)
+
+func pollClass(kind string) bool { return kind == RoundPoll || kind == RoundBaseline }
+
+func lockClass(kind string) string {
+	if pollClass(kind) {
+		return RoundPoll
+	}
+	return kind
+}
+
+// JobKind maps a round kind to its durable worker queue.
+func JobKind(kind string) string {
+	switch kind {
+	case RoundBackfill:
+		return "backfill"
+	case RoundReconcile:
+		return "reconcile"
+	}
+	return "intake"
+}
+
+const roundSelect = `SELECT r.id,r.scope_id,r.kind,r.trigger,r.cutoff_at,r.window_start,r.window_end,e.state,e.reason,e.retry_at,e.recorded_at,
+  (SELECT recorded_at FROM mail_intake_events WHERE round_id=r.id ORDER BY seq LIMIT 1),
+  coalesce(sum(p.pages),0),coalesce(sum(p.items),0),coalesce(sum(p.added),0),coalesce(sum(p.updated),0),coalesce(sum(p.removed),0),
+  coalesce(sum(p.missing),0),coalesce(sum(p.unresolved),0),coalesce(sum(p.matched),0)
+  FROM mail_intake_rounds r JOIN mail_intake_events e ON e.seq=(SELECT seq FROM mail_intake_events WHERE round_id=r.id ORDER BY seq DESC LIMIT 1)
+  LEFT JOIN mail_folder_progress p ON p.round_id=r.id`
+
+const roundGroup = ` GROUP BY r.seq`
 
 type rowScanner interface{ Scan(...any) error }
 
+type Round struct {
+	ID          string     `json:"id"`
+	ScopeID     string     `json:"scope_id"`
+	Kind        string     `json:"kind"`
+	Trigger     string     `json:"trigger"`
+	State       string     `json:"state"`
+	Reason      string     `json:"reason"`
+	Pages       int        `json:"pages"`
+	Items       int        `json:"items"`
+	Added       int        `json:"added"`
+	Updated     int        `json:"updated"`
+	Removed     int        `json:"removed"`
+	Missing     int        `json:"missing"`
+	Unresolved  int        `json:"unresolved"`
+	Matched     int        `json:"matched"`
+	WindowStart time.Time  `json:"window_start"`
+	WindowEnd   time.Time  `json:"window_end"`
+	CutoffAt    time.Time  `json:"cutoff_at"`
+	QueuedAt    time.Time  `json:"queued_at"`
+	UpdatedAt   time.Time  `json:"updated_at"`
+	RetryAt     *time.Time `json:"retry_at,omitempty"`
+}
+
 func scanRound(row rowScanner) (Round, error) {
 	var r Round
-	var start, end, retry string
-	err := row.Scan(&r.ID, &r.ScopeID, &start, &end, &r.State, &r.Reason, &retry, &r.Pages, &r.Items)
+	var start, end, retry, cutoff, updated, queued string
+	err := row.Scan(&r.ID, &r.ScopeID, &r.Kind, &r.Trigger, &cutoff, &start, &end, &r.State, &r.Reason, &retry, &updated, &queued,
+		&r.Pages, &r.Items, &r.Added, &r.Updated, &r.Removed, &r.Missing, &r.Unresolved, &r.Matched)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Round{}, ErrNotFound
 	}
-	r.WindowStart, r.WindowEnd = parseTime(start), parseTime(end)
+	r.WindowStart, r.WindowEnd, r.CutoffAt = parseTime(start), parseTime(end), parseTime(cutoff)
+	r.UpdatedAt, r.QueuedAt = parseTime(updated), parseTime(queued)
 	if t := parseTime(retry); !t.IsZero() {
 		r.RetryAt = &t
 	}
@@ -31,14 +97,18 @@ func scanRound(row rowScanner) (Round, error) {
 }
 
 func readRound(ctx context.Context, q rowQuerier, id string) (Round, error) {
-	return scanRound(q.QueryRowContext(ctx, roundSelect+` WHERE r.id=?`, id))
+	return scanRound(q.QueryRowContext(ctx, roundSelect+` WHERE r.id=?`+roundGroup, id))
 }
 
 func (s *Service) Rounds(ctx context.Context, actor access.Actor, limit int) ([]Round, error) {
 	if err := s.check(ctx, actor, "read", "mail-intake", false); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.Read.QueryContext(ctx, roundSelect+` ORDER BY r.seq DESC LIMIT ?`, boundedLimit(limit))
+	return s.rounds(ctx, ``, boundedLimit(limit))
+}
+
+func (s *Service) rounds(ctx context.Context, where string, limit int, args ...any) ([]Round, error) {
+	rows, err := s.db.Read.QueryContext(ctx, roundSelect+where+roundGroup+` ORDER BY r.seq DESC LIMIT ?`, append(args, limit)...)
 	if err != nil {
 		return nil, err
 	}
@@ -54,48 +124,49 @@ func (s *Service) Rounds(ctx context.Context, actor access.Actor, limit int) ([]
 	return out, rows.Err()
 }
 
-// StartIntake creates a round and durable worker job in the same transaction.
-// Repeated clicks return the active round and reapply the idempotent enqueue.
+// RoundRequest starts a round. Start/End are required for backfill and
+// optional for reconcile (defaulting to the rolling window).
+type RoundRequest struct {
+	Kind      string    `json:"kind"`
+	Trigger   string    `json:"trigger"`
+	Start     time.Time `json:"start"`
+	End       time.Time `json:"end"`
+	FolderIDs []string  `json:"-"`
+}
+
+// StartIntake queues a manual poll round. Repeated clicks return the active
+// round and reapply the idempotent enqueue.
 func (s *Service) StartIntake(ctx context.Context, actor access.Actor, enqueue EnqueueIntakeFunc) (Round, error) {
+	var fn EnqueueRoundFunc
+	if enqueue != nil {
+		fn = func(ctx context.Context, tx *sql.Tx, _, id string) error { return enqueue(ctx, tx, id) }
+	}
+	return s.StartRound(ctx, actor, RoundRequest{Kind: RoundPoll, Trigger: "manual"}, fn)
+}
+
+// StartRound creates a round and its durable worker job in one transaction.
+func (s *Service) StartRound(ctx context.Context, actor access.Actor, req RoundRequest, enqueue EnqueueRoundFunc) (Round, error) {
 	if err := s.check(ctx, actor, "manage", "mail-intake", false); err != nil {
 		return Round{}, err
 	}
-	return s.startIntake(ctx, enqueue)
+	if req.Trigger == "" || req.Trigger == "schedule" || req.Trigger == "rebaseline" || req.Trigger == "cache_reconnected" {
+		req.Trigger = "manual"
+	}
+	return s.startRound(ctx, req, enqueue)
 }
 
-func (s *Service) startIntake(ctx context.Context, enqueue EnqueueIntakeFunc) (Round, error) {
+func (s *Service) startRound(ctx context.Context, req RoundRequest, enqueue EnqueueRoundFunc) (Round, error) {
 	s.scopeMu.RLock()
 	defer s.scopeMu.RUnlock()
 	var result Round
 	err := s.db.Write(ctx, func(tx *sql.Tx) error {
-		scope, err := latestScope(ctx, tx)
+		var err error
+		result, err = s.createRoundTx(ctx, tx, req)
 		if err != nil {
 			return err
 		}
-		result, err = scanRound(tx.QueryRowContext(ctx, roundSelect+` WHERE r.scope_id=? AND e.state IN ('queued','running','retry_wait') ORDER BY r.seq DESC LIMIT 1`, scope.ID))
-		if err != nil && !errors.Is(err, ErrNotFound) {
-			return err
-		}
-		if errors.Is(err, ErrNotFound) {
-			now := time.Now().UTC()
-			result = Round{ID: opaqueID(), ScopeID: scope.ID, State: "queued", WindowStart: now.AddDate(0, 0, -scope.Days), WindowEnd: now}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO mail_intake_rounds(id,scope_id,window_start,window_end) VALUES(?,?,?,?)`, result.ID, result.ScopeID, timestamp(result.WindowStart), timestamp(result.WindowEnd)); err != nil {
-				return err
-			}
-			if err := recordRound(ctx, tx, result.ID, "queued", "", time.Time{}); err != nil {
-				return err
-			}
-			if err := s.enqueueScopeExclusions(ctx, tx, scope, now); err != nil {
-				return err
-			}
-			for _, id := range scope.FolderIDs {
-				if _, err := tx.ExecContext(ctx, `INSERT INTO mail_folder_progress(round_id,folder_id) VALUES(?,?)`, result.ID, id); err != nil {
-					return err
-				}
-			}
-		}
 		if enqueue != nil {
-			return enqueue(ctx, tx, result.ID)
+			return enqueue(ctx, tx, result.Kind, result.ID)
 		}
 		return nil
 	})
@@ -105,41 +176,169 @@ func (s *Service) startIntake(ctx context.Context, enqueue EnqueueIntakeFunc) (R
 	return result, nil
 }
 
-// Intake is the synchronous entry point. A queue worker uses RunIntake with a
-// specific round ID so a delayed job cannot adopt a replacement scope.
+func (s *Service) createRoundTx(ctx context.Context, tx *sql.Tx, req RoundRequest) (Round, error) {
+	scope, err := latestScope(ctx, tx)
+	if err != nil {
+		return Round{}, err
+	}
+	now := s.Now()
+	start, end := now.AddDate(0, 0, -scope.Days), now
+	switch req.Kind {
+	case RoundPoll:
+	case RoundBackfill:
+		if req.Start.IsZero() || req.End.IsZero() {
+			return Round{}, ErrInvalidRange
+		}
+		fallthrough
+	case RoundReconcile:
+		if !req.Start.IsZero() || !req.End.IsZero() {
+			start, end = req.Start.UTC(), req.End.UTC()
+			if !start.Before(end) || end.After(now.Add(time.Hour)) || end.Sub(start) > 90*24*time.Hour || start.Before(now.AddDate(0, 0, -365)) {
+				return Round{}, ErrInvalidRange
+			}
+		}
+	default:
+		return Round{}, ErrInvalidRange
+	}
+	active := roundSelect + ` WHERE r.scope_id=? AND e.state IN ('queued','running','retry_wait') AND r.kind IN (?,?)`
+	args := []any{scope.ID, req.Kind, req.Kind}
+	if req.Kind == RoundPoll {
+		args[2] = RoundBaseline
+	}
+	if req.Kind == RoundBackfill {
+		active += ` AND r.window_start=? AND r.window_end=?`
+		args = append(args, timestamp(start), timestamp(end))
+	}
+	if req.Kind == RoundReconcile && len(req.FolderIDs) > 0 {
+		active += ` AND r.trigger=?`
+		args = append(args, req.Trigger)
+	}
+	existing, err := scanRound(tx.QueryRowContext(ctx, active+roundGroup+` ORDER BY r.seq DESC LIMIT 1`, args...))
+	if err == nil {
+		return existing, nil
+	}
+	if !errors.Is(err, ErrNotFound) {
+		return Round{}, err
+	}
+	folders := scope.FolderIDs
+	if len(req.FolderIDs) > 0 {
+		folders = slices.DeleteFunc(slices.Clone(req.FolderIDs), func(f string) bool { return !slices.Contains(scope.FolderIDs, f) })
+	}
+	type progress struct {
+		folder     string
+		generation int
+		baseline   bool
+	}
+	var rows []progress
+	kind := req.Kind
+	if kind == RoundPoll {
+		mode := "unconfigured"
+		if s.source != nil {
+			mode = s.source.syncMode()
+		}
+		baselines := 0
+		for _, folder := range folders {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO mail_sync_checkpoints(scope_id,folder_id,sync_mode) VALUES(?,?,?) ON CONFLICT DO NOTHING`, scope.ID, folder, mode); err != nil {
+				return Round{}, err
+			}
+			var cp progress
+			var cursor, state string
+			if err := tx.QueryRowContext(ctx, `SELECT generation,cursor,state FROM mail_sync_checkpoints WHERE scope_id=? AND folder_id=?`, scope.ID, folder).Scan(&cp.generation, &cursor, &state); err != nil {
+				return Round{}, err
+			}
+			// Scheduled polls never retry a blocked folder in a loop; a manual
+			// sync does, so the operator can confirm a fix.
+			if state == "blocked" && req.Trigger == "schedule" {
+				continue
+			}
+			cp.folder, cp.baseline = folder, cursor == ""
+			if cp.baseline {
+				baselines++
+			}
+			rows = append(rows, cp)
+		}
+		if len(rows) == 0 {
+			return Round{}, ErrFoldersBlocked
+		}
+		if baselines == len(rows) {
+			kind = RoundBaseline
+		}
+	} else {
+		for _, folder := range folders {
+			rows = append(rows, progress{folder: folder})
+		}
+	}
+	trigger := req.Trigger
+	if trigger == "" {
+		trigger = "manual"
+	}
+	result := Round{ID: opaqueID(), ScopeID: scope.ID, Kind: kind, Trigger: trigger, State: "queued", WindowStart: start, WindowEnd: end, CutoffAt: now, QueuedAt: now, UpdatedAt: now}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO mail_intake_rounds(id,scope_id,window_start,window_end,kind,trigger,cutoff_at) VALUES(?,?,?,?,?,?,?)`,
+		result.ID, result.ScopeID, timestamp(start), timestamp(end), kind, trigger, timestamp(now)); err != nil {
+		return Round{}, err
+	}
+	if err := s.recordRound(ctx, tx, result.ID, "queued", "", time.Time{}); err != nil {
+		return Round{}, err
+	}
+	if pollClass(kind) {
+		if err := s.enqueueScopeExclusions(ctx, tx, scope, now); err != nil {
+			return Round{}, err
+		}
+	}
+	for _, p := range rows {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO mail_folder_progress(round_id,folder_id,generation,baseline) VALUES(?,?,?,?)`, result.ID, p.folder, p.generation, p.baseline); err != nil {
+			return Round{}, err
+		}
+	}
+	return result, nil
+}
+
+// Intake is the synchronous entry point: it queues a poll round and runs it.
 func (s *Service) Intake(ctx context.Context, actor access.Actor) (Round, error) {
 	if err := s.check(ctx, actor, "manage", "mail-intake", false); err != nil {
 		return Round{}, err
 	}
-	r, err := s.startIntake(ctx, nil)
+	r, err := s.startRound(ctx, RoundRequest{Kind: RoundPoll, Trigger: "manual"}, nil)
 	if err != nil {
 		return Round{}, err
 	}
-	return s.runIntake(ctx, r.ID)
+	return s.runRound(ctx, r.ID)
 }
 
+// RunIntake runs a specific round (any kind), so a delayed job cannot adopt a
+// replacement scope.
 func (s *Service) RunIntake(ctx context.Context, actor access.Actor, roundID string) (Round, error) {
 	if err := s.check(ctx, actor, "work", roundID, false); err != nil {
 		return Round{}, err
 	}
-	return s.runIntake(ctx, roundID)
+	return s.runRound(ctx, roundID)
 }
 
-func (s *Service) runIntake(ctx context.Context, roundID string) (Round, error) {
-	if !s.intakeMu.TryLock() {
-		return Round{}, ErrIntakeBusy
-	}
-	defer s.intakeMu.Unlock()
+// roundRun carries per-run state that is not persisted.
+type roundRun struct {
+	Round
+	cacheOK bool
+}
+
+func (s *Service) runRound(ctx context.Context, roundID string) (Round, error) {
 	r, err := readRound(ctx, s.db.Read, roundID)
 	if err != nil {
+		return Round{}, err
+	}
+	mu := s.roundMu[lockClass(r.Kind)]
+	if mu == nil || !mu.TryLock() {
+		return Round{}, ErrIntakeBusy
+	}
+	defer mu.Unlock()
+	if r, err = readRound(ctx, s.db.Read, roundID); err != nil {
 		return Round{}, err
 	}
 	switch r.State {
 	case "complete", "superseded", "blocked":
 		return r, nil
 	case "retry_wait":
-		if r.RetryAt != nil && time.Until(*r.RetryAt) > 0 {
-			return r, &Failure{Kind: FailureKind(r.Reason), RetryAfter: time.Until(*r.RetryAt)}
+		if wait := r.RetryAt.Sub(s.Now()); r.RetryAt != nil && wait > 0 {
+			return r, &Failure{Kind: FailureKind(r.Reason), RetryAfter: wait}
 		}
 	}
 	if err := s.db.Write(ctx, func(tx *sql.Tx) error {
@@ -150,28 +349,46 @@ func (s *Service) runIntake(ctx context.Context, roundID string) (Round, error) 
 		if current.State == "superseded" || current.State == "running" {
 			return nil
 		}
-		return recordRound(ctx, tx, roundID, "running", "", time.Time{})
+		return s.recordRound(ctx, tx, roundID, "running", "", time.Time{})
 	}); err != nil {
 		return r, err
 	}
+	run := &roundRun{Round: r, cacheOK: true}
+	if err := s.checkCache(ctx, run); err != nil {
+		return s.finish(ctx, roundID, err)
+	}
 	for {
-		complete, err := s.runPage(ctx, r)
+		complete, err := s.runPage(ctx, run)
 		if err != nil || complete {
-			final, readErr := readRound(ctx, s.db.Read, roundID)
-			if readErr == nil {
-				r = final
-			}
-			return r, err
+			return s.finish(ctx, roundID, err)
 		}
 	}
 }
 
-func recordRound(ctx context.Context, tx *sql.Tx, roundID, state, reason string, retry time.Time) error {
-	_, err := tx.ExecContext(ctx, `INSERT INTO mail_intake_events(round_id,state,reason,recorded_at,retry_at) VALUES(?,?,?,?,?)`, roundID, state, reason, timestamp(time.Now()), timestamp(retry))
+func (s *Service) finish(ctx context.Context, roundID string, err error) (Round, error) {
+	final, readErr := readRound(ctx, s.db.Read, roundID)
+	if readErr != nil {
+		return Round{}, errors.Join(err, readErr)
+	}
+	return final, err
+}
+
+func (s *Service) recordRound(ctx context.Context, tx *sql.Tx, roundID, state, reason string, retry time.Time) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO mail_intake_events(round_id,state,reason,recorded_at,retry_at) VALUES(?,?,?,?,?)`, roundID, state, reason, timestamp(s.Now()), timestamp(retry))
 	return err
 }
 
-func (s *Service) runPage(ctx context.Context, r Round) (bool, error) {
+type folderProgress struct {
+	folder     string
+	next       string
+	pages      int
+	items      int
+	generation int
+	baseline   bool
+	state      string
+}
+
+func (s *Service) runPage(ctx context.Context, r *roundRun) (bool, error) {
 	// Scope changes are serialized with a single page fetch and commit. A
 	// queued job never starts a page after its scope revision is superseded.
 	s.scopeMu.RLock()
@@ -183,17 +400,17 @@ func (s *Service) runPage(ctx context.Context, r Round) (bool, error) {
 	if scope.ID != r.ScopeID {
 		return true, nil
 	}
-	var folder, next string
-	var pages int
-	err = s.db.Read.QueryRowContext(ctx, `SELECT folder_id,next_link,pages FROM mail_folder_progress WHERE round_id=? AND done=0 ORDER BY rowid LIMIT 1`, r.ID).Scan(&folder, &next, &pages)
+	var p folderProgress
+	err = s.db.Read.QueryRowContext(ctx, `SELECT folder_id,next_link,pages,items,generation,baseline,state FROM mail_folder_progress WHERE round_id=? AND done=0 ORDER BY rowid LIMIT 1`, r.ID).
+		Scan(&p.folder, &p.next, &p.pages, &p.items, &p.generation, &p.baseline, &p.state)
 	if errors.Is(err, sql.ErrNoRows) {
-		return true, s.db.Write(ctx, func(tx *sql.Tx) error { return recordRound(ctx, tx, r.ID, "complete", "", time.Time{}) })
+		return true, s.completeRound(ctx, r)
 	}
 	if err != nil {
 		return false, err
 	}
-	if pages >= 1000 {
-		return false, s.pageFailure(ctx, r.ID, &Failure{Kind: FailureInvalid})
+	if p.pages >= 1000 {
+		return false, s.folderFailure(ctx, r, p.folder, &Failure{Kind: FailureInvalid})
 	}
 	src, err := s.activeSource()
 	if err != nil {
@@ -207,32 +424,181 @@ func (s *Service) runPage(ctx context.Context, r Round) (bool, error) {
 	if scope.mailbox != m {
 		return false, s.pageFailure(ctx, r.ID, ErrMailboxChanged)
 	}
-	messages, continuation, err := src.messages(ctx, m, folder, r.WindowStart, r.WindowEnd, next)
-	if err != nil {
-		return false, s.pageFailure(ctx, r.ID, err)
+	page := pageContext{src: src, mailbox: m, scope: scope, progress: p}
+	switch {
+	case pollClass(r.Kind):
+		err = s.pollPage(ctx, r, page)
+	case r.Kind == RoundBackfill:
+		err = s.backfillPage(ctx, r, page)
+	case r.Kind == RoundReconcile:
+		err = s.reconcilePage(ctx, r, page)
+	default:
+		err = s.folderFailure(ctx, r, p.folder, &Failure{Kind: FailureInvalid})
 	}
+	return false, err
+}
+
+type pageContext struct {
+	src      MailSource
+	mailbox  Mailbox
+	scope    Scope
+	progress folderProgress
+}
+
+func (s *Service) boundary(scope Scope) boundary {
+	now := s.Now()
+	return func(t time.Time) bool { return scope.within(t, now) }
+}
+
+// commitObserved persists observed items, enqueues their downstream jobs and
+// counts added and updated items. It runs inside the page transaction.
+func (s *Service) commitObserved(ctx context.Context, tx *sql.Tx, r *roundRun, pc pageContext, folder string, messages []graphMessage, rebind map[string]string) (added, updated int, err error) {
+	now := s.Now()
+	in := s.boundary(pc.scope)
 	for _, msg := range messages {
-		if !validGraphID(msg.ID) {
-			return false, s.pageFailure(ctx, r.ID, &Failure{Kind: FailureInvalid})
+		obs, err := persistItem(ctx, tx, pc.mailbox, r.ID, folder, msg, now, in, rebind[msg.ID])
+		if err != nil {
+			return 0, 0, err
+		}
+		switch {
+		case obs.New:
+			added++
+		case obs.Changed || obs.Rebound:
+			updated++
+		}
+		if s.enqueue != nil {
+			if err := s.enqueue(ctx, tx, obs.Item.ID, obs.Item.Fingerprint, obs.Item.Reason, msg.Headers); err != nil {
+				return 0, 0, err
+			}
 		}
 	}
-	err = s.db.Write(ctx, func(tx *sql.Tx) error {
-		now := time.Now()
-		for _, msg := range messages {
-			item, err := persistItem(ctx, tx, m, r, folder, msg, now)
-			if err != nil {
-				return err
-			}
-			if s.enqueue != nil {
-				if err := s.enqueue(ctx, tx, item.ID, item.Fingerprint, item.Reason, msg.Headers); err != nil {
-					return err
-				}
+	return added, updated, nil
+}
+
+// commitRemoved records folder removals. An item left with no active
+// membership in a selected folder gets an outside_folders Classification
+// Record; its Evidence and case links are untouched.
+func (s *Service) commitRemoved(ctx context.Context, tx *sql.Tx, pc pageContext, folder string, ids []string) (int, error) {
+	var removed int
+	for _, id := range ids {
+		itemID, err := removeMembership(ctx, tx, pc.mailbox, folder, id, s.Now())
+		if err != nil {
+			return 0, err
+		}
+		if itemID == "" {
+			continue
+		}
+		removed++
+		item, err := readItem(ctx, tx, itemID)
+		if err != nil {
+			return 0, err
+		}
+		if len(observedFolders(item, pc.scope)) == 0 && s.enqueue != nil && item.Candidate {
+			if err := s.enqueue(ctx, tx, item.ID, item.Fingerprint, "outside_folders", nil); err != nil {
+				return 0, err
 			}
 		}
-		_, err := tx.ExecContext(ctx, `UPDATE mail_folder_progress SET next_link=?,done=?,pages=pages+1,items=items+? WHERE round_id=? AND folder_id=?`, continuation, continuation == "", len(messages), r.ID, folder)
+	}
+	return removed, nil
+}
+
+// refreshWindowState marks memberships whose email aged out of the rolling
+// window as outside_window. Ageing out is never a removal and opens no gap.
+func (s *Service) refreshWindowState(ctx context.Context, tx *sql.Tx, scope Scope, folder string) error {
+	start := timestamp(s.Now().AddDate(0, 0, -scope.Days))
+	_, err := tx.ExecContext(ctx, `UPDATE mail_folder_memberships SET window_state=CASE WHEN
+		(SELECT max(received_at,sent_at) FROM mailbox_items WHERE id=item_id) < ? THEN 'outside_window' ELSE 'in_window' END WHERE folder_id=?`, start, folder)
+	return err
+}
+
+func (s *Service) backfillPage(ctx context.Context, r *roundRun, pc pageContext) error {
+	p := pc.progress
+	messages, next, err := pc.src.messages(ctx, pc.mailbox, p.folder, r.WindowStart, r.WindowEnd, p.next)
+	if err != nil {
+		return s.folderFailure(ctx, r, p.folder, err)
+	}
+	rebind, err := s.detectMoves(ctx, pc.src, pc.mailbox, messages)
+	if err != nil {
+		return s.folderFailure(ctx, r, p.folder, err)
+	}
+	return s.db.Write(ctx, func(tx *sql.Tx) error {
+		added, updated, err := s.commitObserved(ctx, tx, r, pc, p.folder, messages, rebind)
+		if err != nil {
+			return err
+		}
+		state, completed := "", ""
+		if next == "" {
+			state, completed = "complete", timestamp(s.Now())
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE mail_folder_progress SET next_link=?,done=?,pages=pages+1,items=items+?,added=added+?,updated=updated+?,state=?,completed_at=? WHERE round_id=? AND folder_id=?`,
+			next, next == "", len(messages), added, updated, state, completed, r.ID, p.folder)
 		return err
 	})
-	return false, err
+}
+
+// completeRound records the round outcome once every folder is done. A
+// folder-level failure blocks the round for operator attention after the
+// other folders have finished.
+func (s *Service) completeRound(ctx context.Context, r *roundRun) error {
+	var failed string
+	err := s.db.Read.QueryRowContext(ctx, `SELECT reason FROM mail_folder_progress WHERE round_id=? AND state='failed' ORDER BY rowid LIMIT 1`, r.ID).Scan(&failed)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	err = s.db.Write(ctx, func(tx *sql.Tx) error {
+		current, err := readRound(ctx, tx, r.ID)
+		if err != nil || current.State == "superseded" {
+			return err
+		}
+		if failed != "" {
+			return s.recordRound(ctx, tx, r.ID, "blocked", failed, time.Time{})
+		}
+		if err := s.recordRound(ctx, tx, r.ID, "complete", "", time.Time{}); err != nil {
+			return err
+		}
+		if pollClass(r.Kind) && r.cacheOK {
+			return s.afterReconnectTx(ctx, tx, r)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if failed != "" {
+		return &Failure{Kind: FailureKind(failed)}
+	}
+	return nil
+}
+
+// folderFailure isolates folder-specific failures (permission denied, folder
+// missing, invalid data) so one folder never stalls the others (story 3).
+// Source-wide and retryable failures are handled by pageFailure.
+func (s *Service) folderFailure(ctx context.Context, r *roundRun, folder string, cause error) error {
+	var failure *Failure
+	if !errors.As(cause, &failure) {
+		return s.pageFailure(ctx, r.ID, cause)
+	}
+	switch failure.Kind {
+	case FailureDenied, FailureMissing, FailureInvalid, FailureTooLarge:
+	default:
+		return s.pageFailure(ctx, r.ID, cause)
+	}
+	reason := string(failure.Kind)
+	return s.db.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE mail_folder_progress SET done=1,state='failed',reason=?,completed_at=? WHERE round_id=? AND folder_id=?`, reason, timestamp(s.Now()), r.ID, folder); err != nil {
+			return err
+		}
+		kind := "folder_unavailable"
+		if failure.Kind == FailureDenied {
+			kind = "permission_denied"
+		}
+		if pollClass(r.Kind) {
+			if _, err := tx.ExecContext(ctx, `UPDATE mail_sync_checkpoints SET state='blocked',reason=? WHERE scope_id=? AND folder_id=?`, reason, r.ScopeID, folder); err != nil {
+				return err
+			}
+		}
+		return s.openGapTx(ctx, tx, r, folder, kind, time.Time{}, time.Time{}, reason, false)
+	})
 }
 
 func (s *Service) pageFailure(ctx context.Context, roundID string, cause error) error {
@@ -244,16 +610,17 @@ func (s *Service) pageFailure(ctx context.Context, roundID string, cause error) 
 		reason = string(safe.Kind)
 		if safe.Retryable() {
 			state = "retry_wait"
-			if safe.RetryAfter <= 0 {
-				safe.RetryAfter = 15 * time.Second
+			if safe.RetryAfter > 0 {
+				retry = s.Now().Add(safe.RetryAfter)
 			}
-			retry = time.Now().Add(safe.RetryAfter)
 		}
 		cause = &safe
+	case errors.Is(cause, ErrSourceChanged):
+		reason = "source_changed"
 	case !errors.Is(cause, ErrMailboxChanged):
 		return cause
 	}
-	if err := s.db.Write(ctx, func(tx *sql.Tx) error { return recordRound(ctx, tx, roundID, state, reason, retry) }); err != nil {
+	if err := s.db.Write(ctx, func(tx *sql.Tx) error { return s.recordRound(ctx, tx, roundID, state, reason, retry) }); err != nil {
 		return err
 	}
 	return cause

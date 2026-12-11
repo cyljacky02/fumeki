@@ -85,6 +85,62 @@ function SafeIsDraft($item) {
   try { return (-not [bool]$item.Sent) } catch { return $false }
 }
 
+function SafeInt([scriptblock]$f) {
+  try { return [int](& $f) } catch { return -1 }
+}
+
+function SafeBool([scriptblock]$f) {
+  try { return [bool](& $f) } catch { return $false }
+}
+
+function InWindow([string]$s, [DateTime]$startUtc, [DateTime]$endUtc) {
+  if ($s -eq '') { return $false }
+  $t = [DateTime]::Parse($s).ToUniversalTime()
+  return ($t -ge $startUtc -and $t -le $endUtc)
+}
+
+function HasAttachments($item) {
+  try { return ([int]$item.Attachments.Count -gt 0) } catch { return $false }
+}
+
+function MessageJson($m, [string]$recStr, [string]$sentStr) {
+  return [pscustomobject]@{
+    id                  = [string]$m.EntryID
+    change_key          = SafeChangeKey $m
+    subject             = [string]$m.Subject
+    sender              = SafeSender $m
+    internet_message_id = SafeMapiStr $m 'http://schemas.microsoft.com/mapi/proptag/0x1035001F'
+    in_reply_to         = SafeMapiStr $m 'http://schemas.microsoft.com/mapi/proptag/0x1042001F'
+    references          = SafeMapiStr $m 'http://schemas.microsoft.com/mapi/proptag/0x1039001F'
+    transport_headers   = SafeMapiStr $m 'http://schemas.microsoft.com/mapi/proptag/0x007D001F'
+    sent_at             = $sentStr
+    received_at         = $recStr
+    is_draft            = SafeIsDraft $m
+    has_attachments     = HasAttachments $m
+  }
+}
+
+function AttachmentList($item) {
+  $list = New-Object System.Collections.ArrayList
+  try {
+    for ($i = 1; $i -le $item.Attachments.Count; $i++) {
+      $a = $item.Attachments.Item($i)
+      $mime = SafeMapiStr $a 'http://schemas.microsoft.com/mapi/proptag/0x370E001F'
+      $cid = SafeMapiStr $a 'http://schemas.microsoft.com/mapi/proptag/0x3712001F'
+      $name = ''
+      try { $name = [string]$a.FileName } catch { try { $name = [string]$a.DisplayName } catch {} }
+      [void]$list.Add([pscustomobject]@{
+        index        = $i
+        name         = $name
+        content_type = $mime
+        size         = [int64]$a.Size
+        is_inline    = ($cid -ne '')
+      })
+    }
+  } catch {}
+  return $list
+}
+
 try {
   $raw = [Console]::In.ReadToEnd()
   $req = $raw | ConvertFrom-Json
@@ -109,6 +165,8 @@ try {
         store_id        = [string]$st.StoreID
         store_name      = [string]$st.DisplayName
         outlook_version = [string]$outlook.Version
+        connection_mode = SafeInt { $ns.ExchangeConnectionMode }
+        offline         = SafeBool { $ns.Offline }
       })
     }
     'folders' {
@@ -140,69 +198,127 @@ try {
       }
       Emit ([pscustomobject]@{ ok = $true; folders = @($out) })
     }
-    'messages' {
+    'sync' {
+      # Stable watermark paging (P1): resume strictly after the committed
+      # (LastModificationTime, EntryID) watermark in ascending order, so an
+      # item modified or inserted mid-round moves after the watermark instead
+      # of shifting offsets and being skipped.
       $folder = $ns.GetFolderFromID([string]$req.folder_id, [string]$req.store_id)
       $startUtc = [DateTime]::Parse([string]$req.start).ToUniversalTime()
-      $endUtc = [DateTime]::Parse([string]$req.end).ToUniversalTime()
-      $cutoffMod = $startUtc.AddDays(-2)
-      $offset = [int]$req.offset
+      $endUtc = [DateTime]::MaxValue
+      if ([string]$req.end -ne '') { $endUtc = [DateTime]::Parse([string]$req.end).ToUniversalTime() }
+      $afterMod = [DateTime]::Parse([string]$req.after_mod).ToUniversalTime()
+      $afterKey = $afterMod.ToString('yyyyMMddHHmmssfffffff') + '|' + [string]$req.after_id
       $limit = [int]$req.limit
       if ($limit -le 0 -or $limit -gt 100) { $limit = 50 }
       $items = $folder.Items
       $items.Sort('[LastModificationTime]', $true)
-      $matched = 0
-      $hasMore = $false
-      $msgs = New-Object System.Collections.ArrayList
+      $keys = New-Object 'System.Collections.Generic.List[string]'
+      $byKey = @{}
       foreach ($m in $items) {
-        $modUtcStr = SafeUtc $m.LastModificationTime
-        if ($modUtcStr -ne '') {
-          $modUtc = [DateTime]::Parse($modUtcStr).ToUniversalTime()
-          if ($modUtc -lt $cutoffMod) { break }
-        }
+        $modStr = SafeUtc $m.LastModificationTime
+        if ($modStr -eq '') { continue }
+        $mod = [DateTime]::Parse($modStr).ToUniversalTime()
+        if ($mod -lt $afterMod) { break }
+        $key = $mod.ToString('yyyyMMddHHmmssfffffff') + '|' + [string]$m.EntryID
+        if ([string]::CompareOrdinal($key, $afterKey) -le 0) { continue }
+        [void]$keys.Add($key)
+        $byKey[$key] = @($m, $mod)
+      }
+      $keys.Sort([StringComparer]::Ordinal)
+      $msgs = New-Object System.Collections.ArrayList
+      $nextMod = $afterMod
+      $nextId = [string]$req.after_id
+      $hasMore = $false
+      for ($i = 0; $i -lt $keys.Count; $i++) {
+        if ($msgs.Count -ge $limit) { $hasMore = $true; break }
+        $pair = $byKey[$keys[$i]]
+        $m = $pair[0]
+        $nextMod = $pair[1]
+        $nextId = [string]$m.EntryID
         $cls = 0
         try { $cls = [int]$m.Class } catch {}
         if ($cls -ne 43) { continue }
         $recStr = SafeUtc $m.ReceivedTime
         $sentStr = SafeUtc $m.SentOn
-        $inWin = $false
-        if ($recStr -ne '') {
-          $rt = [DateTime]::Parse($recStr).ToUniversalTime()
-          if ($rt -ge $startUtc -and $rt -le $endUtc) { $inWin = $true }
-        }
-        if (-not $inWin -and $sentStr -ne '') {
-          $st2 = [DateTime]::Parse($sentStr).ToUniversalTime()
-          if ($st2 -ge $startUtc -and $st2 -le $endUtc) { $inWin = $true }
-        }
-        if (-not $inWin) { continue }
-        if ($matched -lt $offset) {
-          $matched++
-          continue
-        }
-        if ($msgs.Count -ge $limit) {
-          $hasMore = $true
-          break
-        }
-        $matched++
-        [void]$msgs.Add([pscustomobject]@{
-          id                  = [string]$m.EntryID
-          change_key          = SafeChangeKey $m
-          subject             = [string]$m.Subject
-          sender              = SafeSender $m
-          internet_message_id = SafeMapiStr $m 'http://schemas.microsoft.com/mapi/proptag/0x1035001F'
-          in_reply_to         = SafeMapiStr $m 'http://schemas.microsoft.com/mapi/proptag/0x1042001F'
-          references          = SafeMapiStr $m 'http://schemas.microsoft.com/mapi/proptag/0x1039001F'
-          transport_headers   = SafeMapiStr $m 'http://schemas.microsoft.com/mapi/proptag/0x007D001F'
-          sent_at             = $sentStr
-          received_at         = $recStr
-          is_draft            = SafeIsDraft $m
-        })
+        if (-not (InWindow $recStr $startUtc $endUtc) -and -not (InWindow $sentStr $startUtc $endUtc)) { continue }
+        [void]$msgs.Add((MessageJson $m $recStr $sentStr))
       }
       Emit ([pscustomobject]@{
-        ok          = $true
-        messages    = @($msgs)
-        has_more    = $hasMore
-        next_offset = ($offset + $msgs.Count)
+        ok       = $true
+        messages = @($msgs)
+        has_more = $hasMore
+        next_mod = $nextMod.ToString('o')
+        next_id  = $nextId
       })
+    }
+    'ids' {
+      # Independent reconciliation path (A02): the Table object keyed on
+      # ReceivedTime/SentOn, never the LastModificationTime scan.
+      $folder = $ns.GetFolderFromID([string]$req.folder_id, [string]$req.store_id)
+      $startUtc = [DateTime]::Parse([string]$req.start).ToUniversalTime()
+      $endUtc = [DateTime]::Parse([string]$req.end).ToUniversalTime()
+      $table = $folder.GetTable()
+      $table.Columns.RemoveAll()
+      [void]$table.Columns.Add('EntryID')
+      [void]$table.Columns.Add('MessageClass')
+      [void]$table.Columns.Add('ReceivedTime')
+      [void]$table.Columns.Add('SentOn')
+      $refs = New-Object System.Collections.ArrayList
+      $overflow = $false
+      while (-not $table.EndOfTable) {
+        $row = $table.GetNextRow()
+        $cls = [string]$row.Item('MessageClass')
+        if (-not $cls.StartsWith('IPM.Note', [StringComparison]::OrdinalIgnoreCase)) { continue }
+        $recStr = SafeUtc $row.Item('ReceivedTime')
+        $sentStr = SafeUtc $row.Item('SentOn')
+        if (-not (InWindow $recStr $startUtc $endUtc) -and -not (InWindow $sentStr $startUtc $endUtc)) { continue }
+        if ($refs.Count -ge 40000) { $overflow = $true; break }
+        [void]$refs.Add([pscustomobject]@{ id = [string]$row.Item('EntryID'); received_at = $recStr; sent_at = $sentStr })
+      }
+      if ($overflow) {
+        Emit ([pscustomobject]@{ ok = $false; error_kind = 'invalid_response'; detail = 'folder window exceeds the reconciliation enumeration limit' })
+        break
+      }
+      Emit ([pscustomobject]@{ ok = $true; refs = @($refs) })
+    }
+    'item' {
+      $m = $ns.GetItemFromID([string]$req.item_id, [string]$req.store_id)
+      $parentId = ''
+      try { $parentId = [string]$m.Parent.EntryID } catch {}
+      $msg = MessageJson $m (SafeUtc $m.ReceivedTime) (SafeUtc $m.SentOn)
+      $msg | Add-Member -NotePropertyName folder_id -NotePropertyValue $parentId
+      Emit ([pscustomobject]@{ ok = $true; messages = @($msg) })
+    }
+    'attachment' {
+      $item = $ns.GetItemFromID([string]$req.item_id, [string]$req.store_id)
+      $parentId = ''
+      try { $parentId = [string]$item.Parent.EntryID } catch {}
+      if ($parentId -ne [string]$req.folder_id) {
+        Emit ([pscustomobject]@{ ok = $false; error_kind = 'not_found'; detail = 'item moved out of folder' })
+        break
+      }
+      $index = [int]$req.attachment_index
+      if ($index -lt 1 -or $index -gt $item.Attachments.Count) {
+        Emit ([pscustomobject]@{ ok = $false; error_kind = 'not_found'; detail = 'attachment not found' })
+        break
+      }
+      $att = $item.Attachments.Item($index)
+      if ([int]$att.Type -ne 1) {
+        Emit ([pscustomobject]@{ ok = $false; error_kind = 'invalid_response'; detail = 'only file attachments can be read' })
+        break
+      }
+      if ([int64]$att.Size -gt [int64]$req.limit) {
+        Emit ([pscustomobject]@{ ok = $false; error_kind = 'too_large'; detail = 'attachment exceeds the size limit' })
+        break
+      }
+      # Read PR_ATTACH_DATA_BIN in memory; never SaveAsFile to disk.
+      $bytes = [byte[]]$att.PropertyAccessor.GetProperty('http://schemas.microsoft.com/mapi/proptag/0x37010102')
+      if ($bytes.Length -gt [int64]$req.limit) {
+        Emit ([pscustomobject]@{ ok = $false; error_kind = 'too_large'; detail = 'attachment exceeds the size limit' })
+        break
+      }
+      Emit ([pscustomobject]@{ ok = $true; content = [Convert]::ToBase64String($bytes) })
     }
     'body' {
       $item = $ns.GetItemFromID([string]$req.item_id, [string]$req.store_id)
@@ -234,6 +350,7 @@ try {
         in_reply_to       = SafeMapiStr $item 'http://schemas.microsoft.com/mapi/proptag/0x1042001F'
         references        = SafeMapiStr $item 'http://schemas.microsoft.com/mapi/proptag/0x1039001F'
         transport_headers = SafeMapiStr $item 'http://schemas.microsoft.com/mapi/proptag/0x007D001F'
+        attachments       = @(AttachmentList $item)
       })
     }
     default {

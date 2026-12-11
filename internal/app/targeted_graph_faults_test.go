@@ -54,7 +54,7 @@ func TestTARGETEDGraphFaultsLeaveDurableRoundState(t *testing.T) {
 			var calls atomic.Int64
 			transport := targetedTransport(func(req *http.Request) (*http.Response, error) {
 				calls.Add(1)
-				if req.URL.Path != "/v1.0/me/mailFolders/inbox/messages" {
+				if req.URL.Path != "/v1.0/me/mailFolders/inbox/messages/delta" {
 					t.Errorf("unexpected Graph endpoint %s", req.URL.Path)
 				}
 				header := make(http.Header)

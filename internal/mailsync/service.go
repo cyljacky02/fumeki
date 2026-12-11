@@ -37,21 +37,58 @@ type EnqueueIntakeFunc func(ctx context.Context, tx *sql.Tx, roundID string) err
 type MailSource interface {
 	mailbox(ctx context.Context) (Mailbox, error)
 	folders(ctx context.Context, mailbox Mailbox) ([]Folder, error)
+	// messages pages an explicit date range (Backfill).
 	messages(ctx context.Context, mailbox Mailbox, folder string, start, end time.Time, next string) ([]graphMessage, string, error)
 	messageBody(ctx context.Context, mailbox Mailbox, folder, id string) (graphMessage, error)
+	// syncMode labels the incremental mechanism honestly (Graph delta or
+	// Classic Outlook watermark scan); stableIDs reports whether source IDs
+	// survive folder moves.
+	syncMode() string
+	stableIDs() bool
+	// beginSync turns a committed checkpoint cursor (empty for a Sync
+	// Baseline) into the first page cursor of a poll round.
+	beginSync(folder, checkpoint string, windowStart time.Time, overlap time.Duration) (string, error)
+	syncPage(ctx context.Context, mailbox Mailbox, folder, cursor string, windowStart time.Time) (changePage, error)
+	// enumerate lists observable IDs in a window through a path independent
+	// of syncPage, for Mail Reconciliation.
+	enumerate(ctx context.Context, mailbox Mailbox, folder string, start, end time.Time, next string) ([]sourceRef, string, error)
+	item(ctx context.Context, mailbox Mailbox, id string) (graphMessage, error)
+	attachment(ctx context.Context, mailbox Mailbox, folder, itemID, attachmentID string, limit int64) ([]byte, error)
 }
 
+// cacheReporter is implemented by sources backed by a local cache (Classic
+// Outlook) that can be disconnected while still answering queries.
+type cacheReporter interface {
+	cacheState(ctx context.Context) (synced bool, mode string, err error)
+}
+
+// EnqueueRoundFunc durably enqueues the worker job for a round of kind.
+type EnqueueRoundFunc func(ctx context.Context, tx *sql.Tx, kind, roundID string) error
+
 type Service struct {
-	db       *store.DB
-	source   MailSource
-	enqueue  EnqueueFunc
-	intakeMu sync.Mutex
-	scopeMu  sync.RWMutex
+	db         *store.DB
+	source     MailSource
+	enqueue    EnqueueFunc
+	queueRound EnqueueRoundFunc
+	now        func() time.Time
+	roundMu    map[string]*sync.Mutex
+	scopeMu    sync.RWMutex
 }
 
 func New(db *store.DB, source MailSource, enqueue EnqueueFunc) *Service {
-	return &Service{db: db, source: source, enqueue: enqueue}
+	return &Service{db: db, source: source, enqueue: enqueue, now: time.Now, roundMu: map[string]*sync.Mutex{
+		RoundPoll: {}, RoundBackfill: {}, RoundReconcile: {},
+	}}
 }
+
+// SetClock replaces wall time (the TARGETED clock seam).
+func (s *Service) SetClock(now func() time.Time) { s.now = now }
+
+// SetRoundQueue lets MailSync durably enqueue follow-up rounds (for example a
+// reconciliation after a 410 rebaseline) inside its own transactions.
+func (s *Service) SetRoundQueue(fn EnqueueRoundFunc) { s.queueRound = fn }
+
+func (s *Service) Now() time.Time { return s.now().UTC() }
 
 func (s *Service) activeSource() (MailSource, error) {
 	if s.source == nil {
@@ -69,20 +106,17 @@ type Scope struct {
 	ScopeInput
 	ID         string    `json:"id"`
 	RecordedAt time.Time `json:"recorded_at"`
-	mailbox    Mailbox
+	// Backfills are explicit operator-requested date ranges that extend the
+	// Observation Boundary's time dimension for this scope version.
+	Backfills []Range `json:"backfills"`
+	mailbox   Mailbox
 }
 
-type Round struct {
-	ID          string     `json:"id"`
-	ScopeID     string     `json:"scope_id"`
-	State       string     `json:"state"`
-	Reason      string     `json:"reason"`
-	Pages       int        `json:"pages"`
-	Items       int        `json:"items"`
-	WindowStart time.Time  `json:"window_start"`
-	WindowEnd   time.Time  `json:"window_end"`
-	RetryAt     *time.Time `json:"retry_at,omitempty"`
+type Range struct {
+	Start time.Time `json:"start"`
+	End   time.Time `json:"end"`
 }
+
 
 func (s *Service) check(ctx context.Context, actor access.Actor, action access.Action, id string, sensitive bool) error {
 	return access.Check(ctx, s.db, actor, action, access.Resource{ID: id, Scope: "mailbox"}, sensitive)
@@ -145,6 +179,9 @@ func verifyBinding(ctx context.Context, q rowQuerier, m Mailbox) error {
 		return err
 	}
 	if bound != m {
+		if (bound.TenantID == outlookCOMTenant) != (m.TenantID == outlookCOMTenant) {
+			return ErrSourceChanged
+		}
 		return ErrMailboxChanged
 	}
 	return nil
@@ -179,7 +216,7 @@ func (s *Service) SetScope(ctx context.Context, actor access.Actor, in ScopeInpu
 	if err != nil {
 		return Scope{}, err
 	}
-	result := Scope{ScopeInput: ScopeInput{FolderIDs: ids, Days: in.Days}, ID: opaqueID(), RecordedAt: time.Now().UTC(), mailbox: m}
+	result := Scope{ScopeInput: ScopeInput{FolderIDs: ids, Days: in.Days}, ID: opaqueID(), RecordedAt: s.Now(), mailbox: m}
 	encoded, err := json.Marshal(ids)
 	if err != nil {
 		return Scope{}, err
@@ -218,8 +255,10 @@ type rowQuerier interface {
 
 func latestScope(ctx context.Context, q rowQuerier) (Scope, error) {
 	var scope Scope
-	var ids, recorded string
-	err := q.QueryRowContext(ctx, `SELECT id,tenant_id,mailbox_id,folder_ids,days,recorded_at FROM mail_scope_versions ORDER BY seq DESC LIMIT 1`).Scan(&scope.ID, &scope.mailbox.TenantID, &scope.mailbox.ID, &ids, &scope.Days, &recorded)
+	var ids, recorded, backfills string
+	err := q.QueryRowContext(ctx, `SELECT s.id,s.tenant_id,s.mailbox_id,s.folder_ids,s.days,s.recorded_at,
+		(SELECT json_group_array(json_array(r.window_start,r.window_end)) FROM mail_intake_rounds r WHERE r.scope_id=s.id AND r.kind='backfill')
+		FROM mail_scope_versions s ORDER BY s.seq DESC LIMIT 1`).Scan(&scope.ID, &scope.mailbox.TenantID, &scope.mailbox.ID, &ids, &scope.Days, &recorded, &backfills)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Scope{}, ErrNoScope
 	}
@@ -229,6 +268,14 @@ func latestScope(ctx context.Context, q rowQuerier) (Scope, error) {
 	scope.RecordedAt = parseTime(recorded)
 	if err := json.Unmarshal([]byte(ids), &scope.FolderIDs); err != nil {
 		return Scope{}, err
+	}
+	var ranges [][2]string
+	if err := json.Unmarshal([]byte(backfills), &ranges); err != nil {
+		return Scope{}, err
+	}
+	scope.Backfills = make([]Range, 0, len(ranges))
+	for _, r := range ranges {
+		scope.Backfills = append(scope.Backfills, Range{Start: parseTime(r[0]), End: parseTime(r[1])})
 	}
 	return scope, nil
 }

@@ -40,7 +40,7 @@ func (g *graphFixture) RoundTrip(r *http.Request) (*http.Response, error) {
 		g.t.Fatalf("unexpected Graph URL %s", r.URL.Path)
 	}
 	var value any
-	if len(parts) == 6 {
+	if len(parts) == 7 && parts[6] == "delta" {
 		g.pageCalls++
 		if strings.Contains(selected, "body") || !strings.Contains(r.URL.Query().Get("$filter"), "receivedDateTime") {
 			g.t.Fatal("intake is not a bounded metadata read")
@@ -52,7 +52,7 @@ func (g *graphFixture) RoundTrip(r *http.Request) (*http.Response, error) {
 			draft["isDraft"] = true
 			items = append(items, draft)
 		}
-		value = map[string]any{"value": items}
+		value = map[string]any{"value": items, "@odata.deltaLink": "https://graph.microsoft.com/v1.0/me/mailFolders/" + parts[4] + "/messages/delta?$deltatoken=t1"}
 	} else {
 		g.bodyCalls++
 		if parts[4] != "Inbox" || !strings.Contains(selected, "internetMessageHeaders") {
@@ -81,7 +81,7 @@ func (g *graphFixture) metadata(id, messageID string) map[string]any {
 
 func TestTARGETEDPageAtomicityEvidenceAndScope(t *testing.T) {
 	ctx := t.Context()
-	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "mailops"), audit.Schema, jobs.Schema, mailsync.Schema, evidence.Schema, evidence.SubjectSchema, evidence.HeaderSchema)
+	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "mailops"), audit.Schema, jobs.Schema, mailsync.Schema, evidence.Schema, evidence.SubjectSchema, evidence.HeaderSchema, mailsync.SyncSchema, evidence.M2Schema)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -178,7 +178,7 @@ func TestTARGETEDPageAtomicityEvidenceAndScope(t *testing.T) {
 		t.Fatalf("reply query: %#v, %v", origin.Replies, err)
 	}
 	collision := fetch("Collision")
-	if collision.LogicalEmailID == origin.LogicalEmailID || collision.IdentityState != "collision" {
+	if collision.LogicalEmailID == origin.LogicalEmailID || collision.IdentityState != "collision_review" {
 		t.Fatalf("collision merged: %#v", collision)
 	}
 	before := graph.bodyCalls

@@ -118,12 +118,43 @@ func allowedGraphURL(u *url.URL) bool {
 	}
 	switch parts[3] {
 	case "mailFolders":
-		return len(parts) == 4 || len(parts) == 5 || (len(parts) == 6 && (parts[5] == "messages" || parts[5] == "childFolders")) ||
-			(len(parts) == 7 && parts[5] == "messages" && validEscapedGraphID(parts[6]))
+		switch {
+		case len(parts) == 4 || len(parts) == 5:
+			return true
+		case len(parts) == 6:
+			return parts[5] == "messages" || parts[5] == "childFolders"
+		case len(parts) < 7 || parts[5] != "messages" || !validEscapedGraphID(parts[6]):
+			return false
+		case len(parts) == 7:
+			// A message by ID, or the folder's messages/delta collection.
+			return true
+		case len(parts) == 8 && parts[7] == "attachments":
+			return metadataOnlyAttachmentList(u.Query())
+		case len(parts) == 9 && parts[7] == "attachments":
+			// A single on-demand attachment read, authorized by the caller.
+			return validEscapedGraphID(parts[8]) && u.RawQuery == ""
+		}
 	case "messages":
 		return len(parts) == 5
 	}
 	return false
+}
+
+// metadataOnlyAttachmentList admits an attachments listing only with an
+// explicit $select that excludes contentBytes, because Graph returns
+// attachment bytes in the listing by default.
+func metadataOnlyAttachmentList(q url.Values) bool {
+	if q.Has("$expand") || len(q["$select"]) != 1 {
+		return false
+	}
+	for _, field := range strings.Split(q.Get("$select"), ",") {
+		switch strings.TrimSpace(field) {
+		case "id", "name", "contentType", "size", "isInline", "lastModifiedDateTime":
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func (t readOnlyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -135,6 +166,9 @@ func (t readOnlyTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	out.Header.Del("X-HTTP-Method-Override")
 	out.Header.Del("X-Method-Override")
 	out.Header.Set("Prefer", `IdType="ImmutableId"`)
+	if strings.HasSuffix(out.URL.Path, "/messages/delta") {
+		out.Header.Add("Prefer", "odata.maxpagesize=50")
+	}
 	return t.next.RoundTrip(out)
 }
 
@@ -249,6 +283,8 @@ func graphFailure(status int, wait time.Duration) *Failure {
 		f.Kind = FailureDenied
 	case status == http.StatusNotFound:
 		f.Kind = FailureMissing
+	case status == http.StatusGone:
+		f.Kind = FailureResync
 	case status == http.StatusTooManyRequests:
 		f.Kind = FailureThrottled
 	case status == http.StatusRequestTimeout || status >= 500:

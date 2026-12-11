@@ -32,7 +32,7 @@ func (f *faultyInbox) transport(t *testing.T) http.RoundTripper {
 		if req.Method != http.MethodGet || req.URL.Host != "graph.microsoft.com" {
 			t.Errorf("unexpected Graph egress %s to %s", req.Method, req.URL.Host)
 		}
-		if req.URL.Path == page {
+		if req.URL.Path == page+"/delta" {
 			var values []string
 			for _, id := range f.order {
 				headers := ""
@@ -42,7 +42,7 @@ func (f *faultyInbox) transport(t *testing.T) http.RoundTripper {
 				values = append(values, fmt.Sprintf(`{"id":%q,"changeKey":"%s-v1","subject":"Subject %s","from":{"emailAddress":{"address":"%s@example.invalid"}},"internetMessageId":"<%s@example.invalid>","receivedDateTime":%q,"sentDateTime":%q%s}`,
 					id, id, id, strings.ToLower(id), id, f.itemTime, f.itemTime, headers))
 			}
-			return reply(200, `{"value":[`+strings.Join(values, ",")+`]}`), nil
+			return reply(200, `{"value":[`+strings.Join(values, ",")+`],"@odata.deltaLink":"https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=t1"}`), nil
 		}
 		if id, found := strings.CutPrefix(req.URL.Path, page+"/"); found {
 			if body, ok := f.bodies[id]; ok {

@@ -42,3 +42,22 @@ CREATE TABLE evidence_pending (
   reason TEXT NOT NULL, recorded_at TEXT NOT NULL, PRIMARY KEY(item_id,fingerprint)
 );
 `
+
+// M2Schema adds the supporting text digest for Logical Email identity and
+// per-revision attachment metadata. Attachment bytes are never stored.
+const M2Schema = `
+ALTER TABLE logical_emails ADD COLUMN text_digest TEXT NOT NULL DEFAULT '';
+CREATE TABLE evidence_attachments (
+  id TEXT PRIMARY KEY, revision_id TEXT NOT NULL REFERENCES evidence_revisions(id), source_attachment_id TEXT NOT NULL COLLATE BINARY,
+  name TEXT NOT NULL, content_type TEXT NOT NULL, size_bytes INTEGER NOT NULL, is_inline INTEGER NOT NULL,
+  UNIQUE(revision_id,source_attachment_id)
+);
+CREATE TRIGGER evidence_attachments_no_update BEFORE UPDATE ON evidence_attachments BEGIN SELECT RAISE(ABORT, 'immutable attachment metadata'); END;
+CREATE TRIGGER evidence_attachments_no_delete BEFORE DELETE ON evidence_attachments BEGIN SELECT RAISE(ABORT, 'immutable attachment metadata'); END;
+CREATE TABLE evidence_attachment_reads (
+  seq INTEGER PRIMARY KEY, attachment_id TEXT NOT NULL REFERENCES evidence_attachments(id), actor TEXT NOT NULL,
+  outcome TEXT NOT NULL, size_bytes INTEGER NOT NULL, recorded_at TEXT NOT NULL
+);
+CREATE TRIGGER evidence_attachment_reads_no_update BEFORE UPDATE ON evidence_attachment_reads BEGIN SELECT RAISE(ABORT, 'immutable attachment read'); END;
+CREATE TRIGGER evidence_attachment_reads_no_delete BEFORE DELETE ON evidence_attachment_reads BEGIN SELECT RAISE(ABORT, 'immutable attachment read'); END;
+`

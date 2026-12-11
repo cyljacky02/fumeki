@@ -40,8 +40,9 @@ type Revision struct {
 	InReplyTo        []string  `json:"in_reply_to"`
 	References       []string  `json:"references"`
 	ContentType      string    `json:"content_type"`
-	SanitizerVersion string    `json:"sanitizer_version"`
-	RecordedAt       time.Time `json:"recorded_at"`
+	SanitizerVersion string       `json:"sanitizer_version"`
+	RecordedAt       time.Time    `json:"recorded_at"`
+	Attachments      []Attachment `json:"attachments"`
 }
 
 type Service struct {
@@ -126,7 +127,7 @@ func (s *Service) process(ctx context.Context, actor access.Actor, action access
 			return err
 		}
 		now := time.Now().UTC().Format(time.RFC3339Nano)
-		logicalID, err := identify(ctx, tx, item, text, body, now)
+		logicalID, err := identify(ctx, tx, item, text, now)
 		if err != nil {
 			return err
 		}
@@ -135,6 +136,9 @@ func (s *Service) process(ctx context.Context, actor access.Actor, action access
 			return err
 		}
 		if err := recordHeaders(ctx, tx, id, body.Headers); err != nil {
+			return err
+		}
+		if err := recordAttachments(ctx, tx, id, body.Attachments); err != nil {
 			return err
 		}
 		_, err = tx.ExecContext(ctx, `DELETE FROM evidence_pending WHERE item_id=? AND fingerprint=?`, item.ID, item.Fingerprint)

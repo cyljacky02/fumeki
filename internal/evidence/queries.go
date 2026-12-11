@@ -158,10 +158,13 @@ func (s *Service) detail(ctx context.Context, itemID string) (Detail, error) {
 		return Detail{}, err
 	}
 	if conflicts > 1 {
-		out.IdentityState = "collision"
+		out.IdentityState = "collision_review"
 	}
 	out.Revision, err = readRevision(ctx, tx, item.ID, id)
 	if err != nil {
+		return Detail{}, err
+	}
+	if out.Revision.Attachments, err = readAttachments(ctx, tx, id); err != nil {
 		return Detail{}, err
 	}
 	matches, err := s.replyCandidates(ctx, tx, item, id)

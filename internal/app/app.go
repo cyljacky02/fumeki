@@ -25,7 +25,7 @@ import (
 )
 
 func Open(ctx context.Context, dir string) (*store.DB, error) {
-	return store.Open(ctx, dir, audit.Schema, jobs.Schema, mailsync.Schema, evidence.Schema, registry.Schema, decision.Schema, cases.Schema, evidence.SubjectSchema, decision.CompletionSchema, evidence.HeaderSchema)
+	return store.Open(ctx, dir, audit.Schema, jobs.Schema, mailsync.Schema, evidence.Schema, registry.Schema, decision.Schema, cases.Schema, evidence.SubjectSchema, decision.CompletionSchema, evidence.HeaderSchema, mailsync.SyncSchema, evidence.M2Schema)
 }
 
 type App struct {

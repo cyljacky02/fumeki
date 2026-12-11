@@ -31,8 +31,8 @@ func TestScopedMailCaseRestart(t *testing.T) {
 		}
 		var raw string
 		switch req.URL.Path {
-		case "/v1.0/me/mailFolders/inbox/messages":
-			raw = fmt.Sprintf(`{"value":[{"id":"Parent","changeKey":"p1","subject":"Settle order","from":{"emailAddress":{"address":"requester@example.invalid"}},"internetMessageId":"<parent@example.invalid>","receivedDateTime":%q,"sentDateTime":%q},{"id":"Reply","changeKey":"r1","subject":"Order update","internetMessageHeaders":[{"name":"In-Reply-To","value":"<parent@example.invalid>"}],"from":{"emailAddress":{"address":"responder@example.invalid"}},"internetMessageId":"<reply@example.invalid>","receivedDateTime":%q,"sentDateTime":%q}]}`, itemTime, itemTime, itemTime, itemTime)
+		case "/v1.0/me/mailFolders/inbox/messages/delta":
+			raw = fmt.Sprintf(`{"value":[{"id":"Parent","changeKey":"p1","subject":"Settle order","from":{"emailAddress":{"address":"requester@example.invalid"}},"internetMessageId":"<parent@example.invalid>","receivedDateTime":%q,"sentDateTime":%q},{"id":"Reply","changeKey":"r1","subject":"Order update","internetMessageHeaders":[{"name":"In-Reply-To","value":"<parent@example.invalid>"}],"from":{"emailAddress":{"address":"responder@example.invalid"}},"internetMessageId":"<reply@example.invalid>","receivedDateTime":%q,"sentDateTime":%q}],"@odata.deltaLink":"https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=t1"}`, itemTime, itemTime, itemTime, itemTime)
 		case "/v1.0/me/mailFolders/inbox/messages/Parent":
 			raw = `{"id":"Parent","changeKey":"p1","body":{"contentType":"html","content":"<p>Please settle order</p><img src='https://tracker.invalid/pixel' />"}}`
 		case "/v1.0/me/mailFolders/inbox/messages/Reply":

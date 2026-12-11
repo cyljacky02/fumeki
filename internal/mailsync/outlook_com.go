@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -34,14 +33,16 @@ type OutlookStatus struct {
 }
 
 type outlookRequest struct {
-	Op       string `json:"op"`
-	StoreID  string `json:"store_id,omitempty"`
-	FolderID string `json:"folder_id,omitempty"`
-	ItemID   string `json:"item_id,omitempty"`
-	Start    string `json:"start,omitempty"`
-	End      string `json:"end,omitempty"`
-	Offset   int    `json:"offset,omitempty"`
-	Limit    int    `json:"limit,omitempty"`
+	Op              string `json:"op"`
+	StoreID         string `json:"store_id,omitempty"`
+	FolderID        string `json:"folder_id,omitempty"`
+	ItemID          string `json:"item_id,omitempty"`
+	Start           string `json:"start,omitempty"`
+	End             string `json:"end,omitempty"`
+	AfterMod        string `json:"after_mod,omitempty"`
+	AfterID         string `json:"after_id,omitempty"`
+	Limit           int64  `json:"limit,omitempty"`
+	AttachmentIndex int    `json:"attachment_index,omitempty"`
 }
 
 type outlookStoresResponse struct {
@@ -58,6 +59,9 @@ type outlookStatusResponse struct {
 	StoreID    string `json:"store_id,omitempty"`
 	StoreName  string `json:"store_name,omitempty"`
 	OutlookVer string `json:"outlook_version,omitempty"`
+	// Namespace.ExchangeConnectionMode (-1 when unreadable) and Namespace.Offline.
+	ConnectionMode int  `json:"connection_mode"`
+	Offline        bool `json:"offline"`
 }
 
 type outlookFoldersResponse struct {
@@ -79,6 +83,8 @@ type outlookRawMessage struct {
 	SentAt            string `json:"sent_at"`
 	ReceivedAt        string `json:"received_at"`
 	IsDraft           bool   `json:"is_draft"`
+	HasAttachments    bool   `json:"has_attachments"`
+	FolderID          string `json:"folder_id,omitempty"`
 }
 
 type outlookMessagesResponse struct {
@@ -87,7 +93,36 @@ type outlookMessagesResponse struct {
 	Detail    string              `json:"detail,omitempty"`
 	Messages  []outlookRawMessage `json:"messages,omitempty"`
 	HasMore   bool                `json:"has_more,omitempty"`
-	NextOff   int                 `json:"next_offset,omitempty"`
+	NextMod   string              `json:"next_mod,omitempty"`
+	NextID    string              `json:"next_id,omitempty"`
+}
+
+type outlookRef struct {
+	ID         string `json:"id"`
+	ReceivedAt string `json:"received_at"`
+	SentAt     string `json:"sent_at"`
+}
+
+type outlookIDsResponse struct {
+	OK        bool         `json:"ok"`
+	ErrorKind string       `json:"error_kind,omitempty"`
+	Detail    string       `json:"detail,omitempty"`
+	Refs      []outlookRef `json:"refs,omitempty"`
+}
+
+type outlookAttachment struct {
+	Index       int    `json:"index"`
+	Name        string `json:"name"`
+	ContentType string `json:"content_type"`
+	Size        int64  `json:"size"`
+	IsInline    bool   `json:"is_inline"`
+}
+
+type outlookAttachmentResponse struct {
+	OK        bool   `json:"ok"`
+	ErrorKind string `json:"error_kind,omitempty"`
+	Detail    string `json:"detail,omitempty"`
+	Content   string `json:"content,omitempty"`
 }
 
 type outlookBodyResponse struct {
@@ -102,11 +137,30 @@ type outlookBodyResponse struct {
 	InReplyTo        string `json:"in_reply_to,omitempty"`
 	References       string `json:"references,omitempty"`
 	TransportHeaders string `json:"transport_headers,omitempty"`
+	Attachments      []outlookAttachment `json:"attachments,omitempty"`
 }
 
 func NewOutlookCOM(storeID string) *OutlookCOM {
 	return &OutlookCOM{storeID: strings.TrimSpace(storeID), exec: runOutlookCOM}
 }
+
+// OutlookExec runs one request of the read-only Classic Outlook COM JSON
+// contract (the PowerShell script's stdin/stdout). It is the TARGETED seam.
+type OutlookExec func(ctx context.Context, request []byte) ([]byte, error)
+
+// NewOutlookCOMWithExec builds the adapter over an injected executor.
+func NewOutlookCOMWithExec(storeID string, exec OutlookExec) *OutlookCOM {
+	return &OutlookCOM{storeID: strings.TrimSpace(storeID), exec: func(ctx context.Context, req outlookRequest) ([]byte, error) {
+		payload, err := json.Marshal(req)
+		if err != nil {
+			return nil, &Failure{Kind: FailureInvalid}
+		}
+		return exec(ctx, payload)
+	}}
+}
+
+// OutlookMailbox is the Mailbox identity bound to a Classic Outlook store.
+func OutlookMailbox(storeID string) Mailbox { return outlookMailbox(storeID) }
 
 // ListOutlookStores discovers available Classic Outlook stores on Windows for setup.
 func ListOutlookStores(ctx context.Context) ([]OutlookStore, error) {
@@ -196,70 +250,20 @@ func (o *OutlookCOM) folders(ctx context.Context, expected Mailbox) ([]Folder, e
 	return out, nil
 }
 
+// messages pages a date range with the same stable watermark scan as
+// incremental sync. Backfill uses it; it never advances a checkpoint.
 func (o *OutlookCOM) messages(ctx context.Context, expected Mailbox, folder string, start, end time.Time, next string) ([]graphMessage, string, error) {
-	if expected != outlookMailbox(o.storeID) {
-		return nil, "", &Failure{Kind: FailureDenied}
-	}
-	if !validGraphID(folder) {
-		return nil, "", &Failure{Kind: FailureInvalid}
-	}
-	offset := 0
-	if next != "" {
-		rawOff, ok := strings.CutPrefix(next, "offset:")
-		if !ok {
-			return nil, "", &Failure{Kind: FailureInvalid, Detail: "invalid Classic Outlook continuation cursor"}
+	if next == "" {
+		var err error
+		if next, err = o.beginSync(folder, "", start, 0); err != nil {
+			return nil, "", err
 		}
-		n, err := strconv.Atoi(rawOff)
-		if err != nil || n <= 0 {
-			return nil, "", &Failure{Kind: FailureInvalid, Detail: "invalid Classic Outlook continuation cursor"}
-		}
-		offset = n
 	}
-	raw, err := o.call(ctx, outlookRequest{
-		Op:       "messages",
-		FolderID: folder,
-		Start:    start.UTC().Format(time.RFC3339Nano),
-		End:      end.UTC().Format(time.RFC3339Nano),
-		Offset:   offset,
-		Limit:    50,
-	})
+	page, err := o.scan(ctx, expected, folder, next, start, end)
 	if err != nil {
 		return nil, "", err
 	}
-	var resp outlookMessagesResponse
-	if json.Unmarshal(raw, &resp) != nil {
-		return nil, "", &Failure{Kind: FailureInvalid, Detail: "Classic Outlook returned malformed message list"}
-	}
-	if !resp.OK {
-		return nil, "", outlookFailure(resp.ErrorKind, resp.Detail)
-	}
-	out := make([]graphMessage, 0, len(resp.Messages))
-	for _, m := range resp.Messages {
-		if !validGraphID(m.ID) {
-			return nil, "", &Failure{Kind: FailureInvalid, Detail: "Classic Outlook returned an invalid item ID"}
-		}
-		msgID, headers := mergeCorrelationHeaders(m.InternetMessageID, m.InReplyTo, m.References, m.TransportHeaders)
-		gm := graphMessage{
-			ID:                m.ID,
-			ChangeKey:         m.ChangeKey,
-			Subject:           m.Subject,
-			InternetMessageID: msgID,
-			Sent:              m.SentAt,
-			Received:          m.ReceivedAt,
-			IsDraft:           m.IsDraft,
-			Headers:           headers,
-		}
-		gm.From.Email.Address = m.Sender
-		out = append(out, gm)
-	}
-	var cont string
-	if resp.HasMore {
-		if resp.NextOff <= offset {
-			return nil, "", &Failure{Kind: FailureInvalid, Detail: "Classic Outlook pagination did not advance"}
-		}
-		cont = fmt.Sprintf("offset:%d", resp.NextOff)
-	}
-	return out, cont, nil
+	return page.Messages, page.Next, nil
 }
 
 func (o *OutlookCOM) messageBody(ctx context.Context, expected Mailbox, folder, id string) (graphMessage, error) {
@@ -286,6 +290,13 @@ func (o *OutlookCOM) messageBody(ctx context.Context, expected Mailbox, folder, 
 	if resp.ID != id || resp.ChangeKey == "" {
 		return graphMessage{}, &Failure{Kind: FailureInvalid}
 	}
+	attachments := make([]AttachmentMeta, 0, len(resp.Attachments))
+	for _, a := range resp.Attachments {
+		if a.Index < 1 {
+			return graphMessage{}, &Failure{Kind: FailureInvalid}
+		}
+		attachments = append(attachments, AttachmentMeta{ID: "idx-" + strconv.Itoa(a.Index), Name: a.Name, ContentType: a.ContentType, Size: a.Size, IsInline: a.IsInline})
+	}
 	contentType := strings.ToLower(strings.TrimSpace(resp.ContentType))
 	if contentType != "html" && contentType != "text" {
 		contentType = "text"
@@ -296,6 +307,8 @@ func (o *OutlookCOM) messageBody(ctx context.Context, expected Mailbox, folder, 
 		ChangeKey:      resp.ChangeKey,
 		ParentFolderID: resp.FolderID,
 		Headers:        headers,
+		HasAttachments: len(attachments) > 0,
+		Attachments:    attachments,
 	}
 	msg.Body = &struct {
 		ContentType string `json:"contentType"`
@@ -313,6 +326,8 @@ func outlookFailure(kind, detail string) *Failure {
 		f.Kind = FailureDenied
 	case "invalid_response":
 		f.Kind = FailureInvalid
+	case "too_large":
+		f.Kind = FailureTooLarge
 	}
 	if f.Detail == "" && f.Kind == FailureUnavailable {
 		f.Detail = "Classic Outlook desktop is unavailable; ensure Classic Outlook is open and signed in"

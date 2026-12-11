@@ -40,8 +40,8 @@ func oneMessageGraph(t *testing.T) *mailsync.Graph {
 	return mailsync.NewGraph(cannedTokens{}, cannedTransport(func(req *http.Request) (*http.Response, error) {
 		var raw string
 		switch req.URL.Path {
-		case "/v1.0/me/mailFolders/inbox/messages":
-			raw = fmt.Sprintf(`{"value":[{"id":"Origin","changeKey":"v1","subject":"Settle order","from":{"emailAddress":{"address":"requester@example.invalid"}},"internetMessageId":"<origin@example.invalid>","receivedDateTime":%q,"sentDateTime":%q}]}`, at, at)
+		case "/v1.0/me/mailFolders/inbox/messages/delta":
+			raw = fmt.Sprintf(`{"value":[{"id":"Origin","changeKey":"v1","subject":"Settle order","from":{"emailAddress":{"address":"requester@example.invalid"}},"internetMessageId":"<origin@example.invalid>","receivedDateTime":%q,"sentDateTime":%q}],"@odata.deltaLink":"https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=t1"}`, at, at)
 		case "/v1.0/me/mailFolders/inbox/messages/Origin":
 			raw = `{"id":"Origin","changeKey":"v1","body":{"contentType":"text","content":"Please settle order 42"}}`
 		default:

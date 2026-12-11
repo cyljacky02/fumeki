@@ -37,12 +37,12 @@ func (c *cannedMail) transport(t *testing.T) http.RoundTripper {
 		ok := func(raw string) (*http.Response, error) {
 			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(raw))}, nil
 		}
-		if req.URL.Path == page {
+		if req.URL.Path == page+"/delta" {
 			var values []string
 			for _, id := range c.ids() {
 				values = append(values, fmt.Sprintf(`{"id":%q,"changeKey":"v1","subject":"Subject %s","from":{"emailAddress":{"address":"requester@example.invalid"}},"internetMessageId":"<%s@example.invalid>","receivedDateTime":%q,"sentDateTime":%q}`, id, id, id, c.itemTime, c.itemTime))
 			}
-			return ok(`{"value":[` + strings.Join(values, ",") + `]}`)
+			return ok(`{"value":[` + strings.Join(values, ",") + `],"@odata.deltaLink":"https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=t1"}`)
 		}
 		if id, found := strings.CutPrefix(req.URL.Path, page+"/"); found {
 			return ok(fmt.Sprintf(`{"id":%q,"changeKey":"v1","body":{"contentType":"text","content":"Please settle order %s"}}`, id, id))

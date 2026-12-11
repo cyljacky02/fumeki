@@ -9,7 +9,7 @@ import (
 
 const foldersPath = "/v1.0/me/mailFolders"
 
-const metadataFields = "id,changeKey,subject,from,sender,internetMessageId,internetMessageHeaders,webLink,sentDateTime,receivedDateTime,isDraft"
+const metadataFields = "id,changeKey,subject,from,sender,internetMessageId,internetMessageHeaders,webLink,sentDateTime,receivedDateTime,isDraft,hasAttachments"
 
 type graphMessage struct {
 	ID                string       `json:"id"`
@@ -23,7 +23,15 @@ type graphMessage struct {
 	Sent              string       `json:"sentDateTime"`
 	Received          string       `json:"receivedDateTime"`
 	IsDraft           bool         `json:"isDraft"`
-	Body              *struct {
+	HasAttachments    bool         `json:"hasAttachments"`
+	// Created is the source creation time (Classic Outlook CreationTime):
+	// preserved by a move, new for a copy (move-detection evidence).
+	Created string `json:"-"`
+	Removed *struct {
+		Reason string `json:"reason"`
+	} `json:"@removed,omitempty"`
+	Attachments []AttachmentMeta `json:"-"`
+	Body        *struct {
 		ContentType string `json:"contentType"`
 		Content     string `json:"content"`
 	} `json:"body"`
@@ -107,16 +115,23 @@ func escapeGraphID(id string) string {
 	return url.PathEscape(id)
 }
 
-func (g *Graph) messages(ctx context.Context, mailbox Mailbox, folder string, start, end time.Time, next string) ([]graphMessage, string, error) {
+// graphEventFilter filters a folder listing on the folder's event field
+// only (Q70): receivedDateTime, or sentDateTime for Sent Items.
+func graphEventFilter(eventField string, start, end time.Time) string {
+	field := "receivedDateTime"
+	if eventField == EventSent {
+		field = "sentDateTime"
+	}
+	return field + " ge " + start.UTC().Format(time.RFC3339Nano) + " and " + field + " le " + end.UTC().Format(time.RFC3339Nano)
+}
+
+func (g *Graph) messages(ctx context.Context, mailbox Mailbox, folder, eventField string, start, end time.Time, next string) ([]graphMessage, string, error) {
 	path := foldersPath + "/" + escapeGraphID(folder) + "/messages"
 	if err := checkContinuation(next, path); err != nil {
 		return nil, "", err
 	}
 	if next == "" {
-		w := func(field string) string {
-			return "(" + field + " ge " + start.UTC().Format(time.RFC3339Nano) + " and " + field + " le " + end.UTC().Format(time.RFC3339Nano) + ")"
-		}
-		next = graphURL(path, url.Values{"$select": {metadataFields}, "$top": {strconv.Itoa(50)}, "$filter": {w("receivedDateTime") + " or " + w("sentDateTime")}})
+		next = graphURL(path, url.Values{"$select": {metadataFields}, "$top": {strconv.Itoa(50)}, "$filter": {graphEventFilter(eventField, start, end)}})
 	}
 	var page collection[graphMessage]
 	if err := g.get(ctx, next, mailbox, &page); err != nil {
@@ -137,7 +152,9 @@ func (g *Graph) messages(ctx context.Context, mailbox Mailbox, folder string, st
 func (g *Graph) messageBody(ctx context.Context, mailbox Mailbox, folder, id string) (graphMessage, error) {
 	var msg graphMessage
 	path := foldersPath + "/" + escapeGraphID(folder) + "/messages/" + escapeGraphID(id)
-	target := graphURL(path, url.Values{"$select": {"id,changeKey,parentFolderId,internetMessageHeaders,body"}})
+	// The business metadata is read with the body, so the caller can verify
+	// that the body belongs to the observation it was asked for.
+	target := graphURL(path, url.Values{"$select": {metadataFields + ",parentFolderId,body"}})
 	if err := g.get(ctx, target, mailbox, &msg); err != nil {
 		return graphMessage{}, err
 	}
@@ -146,6 +163,13 @@ func (g *Graph) messageBody(ctx context.Context, mailbox Mailbox, folder, id str
 	}
 	if msg.ID != id || msg.Body == nil || msg.ChangeKey == "" {
 		return graphMessage{}, &Failure{Kind: FailureInvalid}
+	}
+	if msg.HasAttachments {
+		attachments, err := g.attachmentList(ctx, mailbox, path)
+		if err != nil {
+			return graphMessage{}, err
+		}
+		msg.Attachments = attachments
 	}
 	return msg, nil
 }

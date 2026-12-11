@@ -32,45 +32,90 @@ func canonicalMessageID(value string) string {
 	return "<" + inside[:at] + "@" + strings.ToLower(inside[at+1:]) + ">"
 }
 
-func identify(ctx context.Context, tx *sql.Tx, item mailsync.Item, text string, body mailsync.Body, recorded string) (string, error) {
+// normalizedTextDigest is supporting identity evidence only. It is computed
+// on sanitized text with whitespace collapsed and case folded, never on raw
+// HTML bytes, so Safe Links rewriting or a regenerated HTMLBody cannot cause
+// a false collision_review (Q71).
+func normalizedTextDigest(text string) string {
+	normalized := strings.ToLower(strings.Join(strings.Fields(text), " "))
+	sum := sha256.Sum256([]byte(normalized))
+	return hex.EncodeToString(sum[:])
+}
+
+// identify assigns the revision's Logical Email. Copy identity is canonical
+// Message-ID plus sender and sent time; a contradicting normalized-text
+// digest under the same identity is kept separate as collision_review. A new
+// Evidence revision of an existing Mailbox Item never re-splits its Logical
+// Email.
+// itemLookup reads a Mailbox Item through MailSync's entry point; Evidence
+// never queries MailSync tables directly (ADR 0006, ADR 0008).
+type itemLookup func(ctx context.Context, tx *sql.Tx, id string) (mailsync.Item, error)
+
+func identify(ctx context.Context, tx *sql.Tx, lookup itemLookup, item mailsync.Item, text string, recorded string) (string, error) {
+	var id string
+	err := tx.QueryRowContext(ctx, `SELECT logical_email_id FROM evidence_revisions WHERE item_id=? ORDER BY recorded_at DESC LIMIT 1`, item.ID).Scan(&id)
+	if err == nil {
+		return id, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
 	messageID := canonicalMessageID(item.InternetMessageID)
-	state := "observed"
-	var key string
+	digest := normalizedTextDigest(text)
 	sender, parseErr := mail.ParseAddress(item.Sender)
 	if messageID == "" || parseErr != nil || item.SentAt.IsZero() || strings.TrimSpace(text) == "" {
-		state = "pending_identity"
 		// Incomplete observations cannot participate in copy deduplication.
 		// Retain the canonical ID if one is available for collision review.
-		key = item.ID
-	} else {
-		// Include a digest of the original body so two messages with differing
-		// links or inline content cannot collapse to the same sanitized text.
-		bodyDigest := sha256.Sum256([]byte(body.Content))
-		keyMaterial, _ := json.Marshal([]string{lowerDomain(sender.Address), item.SentAt.UTC().Format(time.RFC3339Nano), strings.TrimSpace(item.Subject), strings.ToLower(body.ContentType), hex.EncodeToString(bodyDigest[:])})
-		hash := sha256.Sum256(keyMaterial)
-		key = hex.EncodeToString(hash[:])
+		id = newID()
+		_, err := tx.ExecContext(ctx, `INSERT INTO logical_emails(id,tenant_id,mailbox_id,message_id,consistency_key,identity_state,recorded_at,text_digest) VALUES(?,?,?,?,?,?,?,?)`,
+			id, item.Mailbox.TenantID, item.Mailbox.ID, messageID, item.ID, "pending_identity", recorded, digest)
+		return id, err
 	}
-	var id string
-	if messageID != "" {
-		err := tx.QueryRowContext(ctx, `SELECT id FROM logical_emails WHERE tenant_id=? AND mailbox_id=? AND message_id=? AND consistency_key=?`, item.Mailbox.TenantID, item.Mailbox.ID, messageID, key).Scan(&id)
-		if err == nil {
-			return id, nil
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
+	senderKey := lowerDomain(sender.Address)
+	sent := item.SentAt.UTC()
+	// Compare against the evidence behind every Logical Email with this
+	// Message-ID, so identity never depends on how an older key was built.
+	rows, err := tx.QueryContext(ctx, `SELECT l.id,l.text_digest,r.item_id,r.body_text FROM logical_emails l
+		JOIN evidence_revisions r ON r.id=(SELECT id FROM evidence_revisions WHERE logical_email_id=l.id ORDER BY recorded_at LIMIT 1)
+		WHERE l.tenant_id=? AND l.mailbox_id=? AND l.message_id=? AND l.identity_state<>'pending_identity' ORDER BY l.recorded_at,l.id`, item.Mailbox.TenantID, item.Mailbox.ID, messageID)
+	if err != nil {
+		return "", err
+	}
+	type candidate struct{ id, digest, itemID, text string }
+	var candidates []candidate
+	for rows.Next() {
+		var c candidate
+		if err := rows.Scan(&c.id, &c.digest, &c.itemID, &c.text); err != nil {
+			rows.Close()
 			return "", err
 		}
-	} else {
-		// Preserve the same pending Logical Email across revisions of one item.
-		err := tx.QueryRowContext(ctx, `SELECT id FROM logical_emails WHERE tenant_id=? AND mailbox_id=? AND message_id='' AND consistency_key=? LIMIT 1`, item.Mailbox.TenantID, item.Mailbox.ID, key).Scan(&id)
-		if err == nil {
-			return id, nil
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
+		candidates = append(candidates, c)
+	}
+	if err := rows.Close(); err != nil {
+		return "", err
+	}
+	for _, c := range candidates {
+		copyItem, err := lookup(ctx, tx, c.itemID)
+		if err != nil {
 			return "", err
 		}
+		other, err := mail.ParseAddress(copyItem.Sender)
+		if c.digest == "" {
+			c.digest = normalizedTextDigest(c.text)
+		}
+		if err == nil && strings.EqualFold(lowerDomain(other.Address), senderKey) && copyItem.SentAt.Equal(sent) && c.digest == digest {
+			return c.id, nil
+		}
 	}
+	state := "observed"
+	if len(candidates) > 0 {
+		state = "collision_review"
+	}
+	keyMaterial, _ := json.Marshal([]string{senderKey, sent.Format(time.RFC3339Nano), digest})
+	hash := sha256.Sum256(keyMaterial)
 	id = newID()
-	_, err := tx.ExecContext(ctx, `INSERT INTO logical_emails(id,tenant_id,mailbox_id,message_id,consistency_key,identity_state,recorded_at) VALUES(?,?,?,?,?,?,?)`, id, item.Mailbox.TenantID, item.Mailbox.ID, messageID, key, state, recorded)
+	_, err = tx.ExecContext(ctx, `INSERT INTO logical_emails(id,tenant_id,mailbox_id,message_id,consistency_key,identity_state,recorded_at,text_digest) VALUES(?,?,?,?,?,?,?,?)`,
+		id, item.Mailbox.TenantID, item.Mailbox.ID, messageID, hex.EncodeToString(hash[:]), state, recorded, digest)
 	return id, err
 }
 

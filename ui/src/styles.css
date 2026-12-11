@@ -114,6 +114,21 @@ tbody tr:last-child td { border-bottom: 0; }
 .record-line { display: flex; align-items: baseline; justify-content: space-between; gap: .55rem; }
 .evidence-status { margin-block: .85rem .35rem; }
 .mail-body, .code-block { margin-block: .5rem; background: #f4f7f9; border: 1px solid var(--line); border-radius: .45rem; padding: .75rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+.health-section { margin-top: 2rem; }
+.health-section:first-of-type { margin-top: 0; }
+.section-heading { margin-bottom: .85rem; padding-bottom: .5rem; border-bottom: 2px solid var(--line); }
+.section-heading h2 { font-size: 1.35rem; }
+.section-heading .description { margin-top: .3rem; }
+.subheading { margin-block: 1rem .5rem; font-size: .98rem; }
+.tight { margin: .35rem 0 0; padding-left: 1.2rem; }
+.tight li + li { margin-top: .15rem; }
+.boundary-limit { margin-bottom: 1rem; padding: .85rem 1rem; border-left: 4px solid #b7791f; border-radius: .45rem; background: #fff7e6; color: #5c3f0e; }
+.boundary-limit p { margin-top: .3rem; font-size: 1.02rem; font-weight: 550; }
+.attachments { margin-top: 1rem; }
+.attachments > .small { margin-bottom: .5rem; }
+.page-heading .actions { margin-bottom: 0; flex-shrink: 0; }
+.toolbar .small { align-self: end; }
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 .mail-body { max-height: 33rem; overflow: auto; font-size: .94rem; unicode-bidi: plaintext; }
 
 @media (max-width: 53rem) {

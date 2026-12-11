@@ -21,27 +21,32 @@ type Input struct {
 }
 
 type Detail struct {
-	Item           mailsync.Item   `json:"item"`
-	LogicalEmailID string          `json:"logical_email_id"`
-	IdentityState  string          `json:"identity_state"`
-	Status         string          `json:"status"`
-	Reason         string          `json:"reason"`
-	Revision       *Revision       `json:"revision"`
-	Replies        []mailsync.Item `json:"replies"`
+	Item           mailsync.Item `json:"item"`
+	LogicalEmailID string        `json:"logical_email_id"`
+	IdentityState  string        `json:"identity_state"`
+	Status         string        `json:"status"`
+	Reason         string        `json:"reason"`
+	Revision       *Revision     `json:"revision"`
+	// ObservedAs names another Mailbox Item of the same Logical Email that
+	// is still observed when this one is not (for example a Classic Outlook
+	// move recorded as a new item): case links resolve through it.
+	ObservedAs string          `json:"observed_as,omitempty"`
+	Replies    []mailsync.Item `json:"replies"`
 }
 
 type Revision struct {
-	ID               string    `json:"id"`
-	ItemID           string    `json:"item_id"`
-	Fingerprint      string    `json:"fingerprint"`
-	BodyHTML         string    `json:"body_html"`
-	BodyText         string    `json:"body_text"`
-	Subject          *string   `json:"subject"`
-	InReplyTo        []string  `json:"in_reply_to"`
-	References       []string  `json:"references"`
-	ContentType      string    `json:"content_type"`
-	SanitizerVersion string    `json:"sanitizer_version"`
-	RecordedAt       time.Time `json:"recorded_at"`
+	ID               string       `json:"id"`
+	ItemID           string       `json:"item_id"`
+	Fingerprint      string       `json:"fingerprint"`
+	BodyHTML         string       `json:"body_html"`
+	BodyText         string       `json:"body_text"`
+	Subject          *string      `json:"subject"`
+	InReplyTo        []string     `json:"in_reply_to"`
+	References       []string     `json:"references"`
+	ContentType      string       `json:"content_type"`
+	SanitizerVersion string       `json:"sanitizer_version"`
+	RecordedAt       time.Time    `json:"recorded_at"`
+	Attachments      []Attachment `json:"attachments"`
 }
 
 type Service struct {
@@ -126,7 +131,7 @@ func (s *Service) process(ctx context.Context, actor access.Actor, action access
 			return err
 		}
 		now := time.Now().UTC().Format(time.RFC3339Nano)
-		logicalID, err := identify(ctx, tx, item, text, body, now)
+		logicalID, err := identify(ctx, tx, s.mail.ItemTx, item, text, now)
 		if err != nil {
 			return err
 		}
@@ -135,6 +140,9 @@ func (s *Service) process(ctx context.Context, actor access.Actor, action access
 			return err
 		}
 		if err := recordHeaders(ctx, tx, id, body.Headers); err != nil {
+			return err
+		}
+		if err := recordAttachments(ctx, tx, id, body.Attachments); err != nil {
 			return err
 		}
 		_, err = tx.ExecContext(ctx, `DELETE FROM evidence_pending WHERE item_id=? AND fingerprint=?`, item.ID, item.Fingerprint)

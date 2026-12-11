@@ -6,8 +6,11 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"mime"
 	"net/http"
 	"strconv"
+	"strings"
+	"time"
 
 	"github.com/cyljacky02/fumeki/internal/access"
 	"github.com/cyljacky02/fumeki/internal/audit"
@@ -132,14 +135,71 @@ func (a *App) Routes(server *web.Server) {
 		return jobs.List(r.Context(), a.DB)
 	})
 	server.Route("POST /api/v1/jobs/{id}/retry", func(w http.ResponseWriter, r *http.Request, actor access.Actor) error {
-		if err := a.checkLocal(r.Context(), actor, "manage", "jobs"); err != nil {
-			return err
-		}
 		id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 		if err != nil || id < 1 {
 			return web.Problem(http.StatusBadRequest, "invalid job ID")
 		}
-		return accepted(w, jobs.Requeue(r.Context(), a.DB, id))
+		return accepted(w, a.RetryJob(r.Context(), actor, id))
+	})
+	query(server, "GET /api/v1/health/sync", func(r *http.Request, actor access.Actor) (Health, error) {
+		return a.Health(r.Context(), actor)
+	})
+	query(server, "GET /api/v1/mail/sync-config", func(r *http.Request, actor access.Actor) (mailsync.Settings, error) {
+		return a.Mail.Settings(r.Context(), actor)
+	})
+	server.Route("PUT /api/v1/mail/sync-config", func(w http.ResponseWriter, r *http.Request, actor access.Actor) error {
+		var input mailsync.Settings
+		if err := web.Decode(w, r, &input); err != nil {
+			return err
+		}
+		result, err := a.Mail.UpdateSettings(r.Context(), actor, input)
+		return respond(w, http.StatusOK, result, err)
+	})
+	for _, kind := range []string{mailsync.RoundBackfill, mailsync.RoundReconcile} {
+		server.Route("POST /api/v1/mail/"+kind, func(w http.ResponseWriter, r *http.Request, actor access.Actor) error {
+			var input struct {
+				Start time.Time `json:"start"`
+				End   time.Time `json:"end"`
+			}
+			if err := web.Decode(w, r, &input); err != nil {
+				return err
+			}
+			round, err := a.QueueRound(r.Context(), actor, kind, input.Start, input.End)
+			return respond(w, http.StatusAccepted, round, err)
+		})
+	}
+	query(server, "GET /api/v1/mail/gaps", func(r *http.Request, actor access.Actor) ([]mailsync.Gap, error) {
+		return a.Mail.Gaps(r.Context(), actor)
+	})
+	query(server, "GET /api/v1/mail/coverage", func(r *http.Request, actor access.Actor) (mailsync.Coverage, error) {
+		q := r.URL.Query()
+		start, err1 := time.Parse(time.RFC3339, q.Get("start"))
+		end, err2 := time.Parse(time.RFC3339, q.Get("end"))
+		knownAt := a.Mail.Now()
+		if raw := q.Get("known_at"); raw != "" {
+			var err error
+			if knownAt, err = time.Parse(time.RFC3339, raw); err != nil {
+				return mailsync.Coverage{}, web.Problem(http.StatusBadRequest, "known_at must be RFC 3339")
+			}
+		}
+		if err1 != nil || err2 != nil {
+			return mailsync.Coverage{}, web.Problem(http.StatusBadRequest, "start and end must be RFC 3339")
+		}
+		return a.Mail.SyncCoverage(r.Context(), actor, mailsync.Mailbox{}, mailsync.Range{Start: start, End: end}, knownAt)
+	})
+	server.Route("GET /api/v1/mail/items/{id}/attachments/{attachment}", func(w http.ResponseWriter, r *http.Request, actor access.Actor) error {
+		content, err := a.Evidence.ReadAttachment(r.Context(), actor, r.PathValue("id"), r.PathValue("attachment"))
+		if err != nil {
+			return respond(w, http.StatusOK, nil, err)
+		}
+		// Download only: never rendered, sniffed or executed in the browser.
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": safeFilename(content.Name)}))
+		w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
+		w.Header().Set("Content-Length", strconv.Itoa(len(content.Data)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(content.Data)
+		return nil
 	})
 	query(server, "GET /api/v1/audit", func(r *http.Request, actor access.Actor) ([]audit.Record, error) {
 		if err := a.checkLocal(r.Context(), actor, "manage", "audit"); err != nil {
@@ -147,6 +207,20 @@ func (a *App) Routes(server *web.Server) {
 		}
 		return audit.Recent(r.Context(), a.DB)
 	})
+}
+
+// safeFilename keeps a download name printable and path-free.
+func safeFilename(name string) string {
+	name = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || strings.ContainsRune(`/\:*?"<>|`, r) {
+			return '_'
+		}
+		return r
+	}, name)
+	if name == "" || name == "." || name == ".." {
+		return "attachment.bin"
+	}
+	return name
 }
 
 func (a *App) checkLocal(ctx context.Context, actor access.Actor, action access.Action, id string) error {
@@ -170,6 +244,14 @@ func respond(w http.ResponseWriter, status int, value any, err error) error {
 	}
 	var failure *mailsync.Failure
 	switch {
+	case errors.As(err, &failure) && failure.Kind == mailsync.FailureTooLarge:
+		return web.Problem(http.StatusRequestEntityTooLarge, failure.Error())
+	case errors.Is(err, evidence.ErrAttachmentNotFound):
+		return web.Problem(http.StatusNotFound, "attachment not found")
+	case errors.Is(err, mailsync.ErrInvalidRange), errors.Is(err, mailsync.ErrInvalidSettings):
+		return web.Problem(http.StatusBadRequest, err.Error())
+	case errors.Is(err, mailsync.ErrFoldersBlocked), errors.Is(err, mailsync.ErrSourceChanged), errors.Is(err, mailsync.ErrIntakeBusy), errors.Is(err, mailsync.ErrRoundNotRetryable):
+		return web.Problem(http.StatusConflict, err.Error())
 	case errors.As(err, &failure):
 		code := http.StatusServiceUnavailable
 		if failure.Status == http.StatusTooManyRequests {

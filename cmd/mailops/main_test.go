@@ -81,11 +81,18 @@ func TestServeNonLoopbackRequiresLoginKeyFileOrExplicitPrintFlag(t *testing.T) {
 	if err := store.WritePrivateNewFile(keyFile, dataDir, []byte(secret+"\n")); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	// Stop serve once it has announced it is listening (a barrier, not a
+	// fixed deadline that a slow -race runner can hit during migrations).
+	// The overall timeout only bounds a hung test.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	out.Reset()
-	if err := run(ctx, []string{"serve", "-data-dir", dataDir, "-listen", "0.0.0.0:0", "-public-origin", "https://mailops.internal", "-login-key-file", keyFile}, strings.NewReader(""), &out); err != nil {
+	started := &bannerWriter{Buffer: &out, marker: "listening on", onMatch: cancel}
+	if err := run(ctx, []string{"serve", "-data-dir", dataDir, "-listen", "0.0.0.0:0", "-public-origin", "https://mailops.internal", "-login-key-file", keyFile}, strings.NewReader(""), started); err != nil {
 		t.Fatalf("serve with login key file failed: %v", err)
+	}
+	if !started.matched {
+		t.Fatal("serve stopped before it started listening")
 	}
 	if strings.Contains(out.String(), secret) {
 		t.Fatalf("login key leaked to stdout: %q", out.String())
@@ -119,4 +126,21 @@ func TestDoctorReportsOutlookCOMSourceWhenConfigured(t *testing.T) {
 	if !strings.Contains(out.String(), `"source": "outlook-com"`) || !strings.Contains(out.String(), `"credential_store": "outlook-classic-session"`) {
 		t.Fatalf("doctor JSON missing outlook-com metadata:\n%s", out.String())
 	}
+}
+
+// bannerWriter records output and calls onMatch once marker appears.
+type bannerWriter struct {
+	*bytes.Buffer
+	marker  string
+	onMatch func()
+	matched bool
+}
+
+func (w *bannerWriter) Write(p []byte) (int, error) {
+	n, err := w.Buffer.Write(p)
+	if !w.matched && strings.Contains(w.Buffer.String(), w.marker) {
+		w.matched = true
+		w.onMatch()
+	}
+	return n, err
 }

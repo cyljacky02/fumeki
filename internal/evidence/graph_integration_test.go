@@ -34,13 +34,16 @@ func (g *graphFixture) Mailbox(context.Context) (mailsync.Mailbox, error) {
 func (g *graphFixture) Token(context.Context) (string, error) { return "synthetic", nil }
 
 func (g *graphFixture) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Path == "/v1.0/me/mailFolders/sentitems" {
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"id":"sentitems"}`))}, nil
+	}
 	selected := r.URL.Query().Get("$select")
 	parts := strings.Split(r.URL.Path, "/")
 	if len(parts) < 6 || parts[5] != "messages" {
 		g.t.Fatalf("unexpected Graph URL %s", r.URL.Path)
 	}
 	var value any
-	if len(parts) == 6 {
+	if len(parts) == 7 && parts[6] == "delta" {
 		g.pageCalls++
 		if strings.Contains(selected, "body") || !strings.Contains(r.URL.Query().Get("$filter"), "receivedDateTime") {
 			g.t.Fatal("intake is not a bounded metadata read")
@@ -52,21 +55,24 @@ func (g *graphFixture) RoundTrip(r *http.Request) (*http.Response, error) {
 			draft["isDraft"] = true
 			items = append(items, draft)
 		}
-		value = map[string]any{"value": items}
+		value = map[string]any{"value": items, "@odata.deltaLink": "https://graph.microsoft.com/v1.0/me/mailFolders/" + parts[4] + "/messages/delta?$deltatoken=t1"}
 	} else {
 		g.bodyCalls++
 		if parts[4] != "Inbox" || !strings.Contains(selected, "internetMessageHeaders") {
 			g.t.Fatal("body request missed selected folder or headers")
 		}
 		body := "<p>work evidence</p><img src='https://tracker.invalid/pixel'><script>run()</script><a href='javascript:run()'>text</a>"
-		var headers []mailsync.Header
-		switch parts[6] {
-		case "Reply":
-			headers = []mailsync.Header{{Name: "In-Reply-To", Value: "<origin@TARGETED.invalid>"}}
-		case "Collision":
+		if parts[6] == "Collision" {
 			body = "<p>different message</p>"
 		}
-		value = map[string]any{"id": parts[6], "changeKey": "v1", "parentFolderId": "Inbox", "body": map[string]string{"contentType": "html", "content": body}, "internetMessageHeaders": headers}
+		// Graph returns the same selected metadata with the body.
+		msg := g.metadata(parts[6], map[string]string{"Reply": "<reply@targeted.invalid>"}[parts[6]])
+		if parts[6] != "Reply" {
+			msg = g.metadata(parts[6], "<origin@targeted.invalid>")
+		}
+		msg["parentFolderId"] = "Inbox"
+		msg["body"] = map[string]string{"contentType": "html", "content": body}
+		value = msg
 	}
 	encoded, err := json.Marshal(value)
 	if err != nil {
@@ -76,12 +82,16 @@ func (g *graphFixture) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 func (g *graphFixture) metadata(id, messageID string) map[string]any {
-	return map[string]any{"id": id, "changeKey": "v1", "internetMessageId": messageID, "subject": "targeted test", "from": map[string]any{"emailAddress": map[string]string{"address": "tester@targeted.invalid"}}, "sentDateTime": g.mailDate.Format(time.RFC3339Nano), "receivedDateTime": g.mailDate.Format(time.RFC3339Nano)}
+	m := map[string]any{"id": id, "changeKey": "v1", "internetMessageId": messageID, "subject": "targeted test", "from": map[string]any{"emailAddress": map[string]string{"address": "tester@targeted.invalid"}}, "sentDateTime": g.mailDate.Format(time.RFC3339Nano), "receivedDateTime": g.mailDate.Format(time.RFC3339Nano)}
+	if id == "Reply" {
+		m["internetMessageHeaders"] = []mailsync.Header{{Name: "In-Reply-To", Value: "<origin@TARGETED.invalid>"}}
+	}
+	return m
 }
 
 func TestTARGETEDPageAtomicityEvidenceAndScope(t *testing.T) {
 	ctx := t.Context()
-	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "mailops"), audit.Schema, jobs.Schema, mailsync.Schema, evidence.Schema, evidence.SubjectSchema, evidence.HeaderSchema)
+	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "mailops"), audit.Schema, jobs.Schema, mailsync.Schema, evidence.Schema, evidence.SubjectSchema, evidence.HeaderSchema, mailsync.SyncSchema, evidence.M2Schema, mailsync.BoundarySchema)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -178,7 +188,7 @@ func TestTARGETEDPageAtomicityEvidenceAndScope(t *testing.T) {
 		t.Fatalf("reply query: %#v, %v", origin.Replies, err)
 	}
 	collision := fetch("Collision")
-	if collision.LogicalEmailID == origin.LogicalEmailID || collision.IdentityState != "collision" {
+	if collision.LogicalEmailID == origin.LogicalEmailID || collision.IdentityState != "collision_review" {
 		t.Fatalf("collision merged: %#v", collision)
 	}
 	before := graph.bodyCalls

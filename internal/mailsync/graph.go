@@ -106,6 +106,10 @@ func allowedGraphURL(u *url.URL) bool {
 	if u == nil || u.Scheme != "https" || u.Host != "graph.microsoft.com" || u.User != nil || u.Opaque != "" || u.Fragment != "" {
 		return false
 	}
+	// $expand could pull attachment bytes or other content into any read.
+	if u.Query().Has("$expand") {
+		return false
+	}
 	parts := strings.Split(u.EscapedPath(), "/")
 	if len(parts) < 4 || parts[0] != "" || parts[1] != "v1.0" || parts[2] != "me" {
 		return false
@@ -118,12 +122,43 @@ func allowedGraphURL(u *url.URL) bool {
 	}
 	switch parts[3] {
 	case "mailFolders":
-		return len(parts) == 4 || len(parts) == 5 || (len(parts) == 6 && (parts[5] == "messages" || parts[5] == "childFolders")) ||
-			(len(parts) == 7 && parts[5] == "messages" && validEscapedGraphID(parts[6]))
+		switch {
+		case len(parts) == 4 || len(parts) == 5:
+			return true
+		case len(parts) == 6:
+			return parts[5] == "messages" || parts[5] == "childFolders"
+		case len(parts) < 7 || parts[5] != "messages" || !validEscapedGraphID(parts[6]):
+			return false
+		case len(parts) == 7:
+			// A message by ID, or the folder's messages/delta collection.
+			return true
+		case len(parts) == 8 && parts[7] == "attachments":
+			return metadataOnlyAttachmentList(u.Query())
+		case len(parts) == 9 && parts[7] == "attachments":
+			// A single on-demand attachment read, authorized by the caller.
+			return validEscapedGraphID(parts[8]) && u.RawQuery == ""
+		}
 	case "messages":
 		return len(parts) == 5
 	}
 	return false
+}
+
+// metadataOnlyAttachmentList admits an attachments listing only with an
+// explicit $select that excludes contentBytes, because Graph returns
+// attachment bytes in the listing by default.
+func metadataOnlyAttachmentList(q url.Values) bool {
+	if q.Has("$expand") || len(q["$select"]) != 1 {
+		return false
+	}
+	for _, field := range strings.Split(q.Get("$select"), ",") {
+		switch strings.TrimSpace(field) {
+		case "id", "name", "contentType", "size", "isInline", "lastModifiedDateTime":
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func (t readOnlyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -135,6 +170,9 @@ func (t readOnlyTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	out.Header.Del("X-HTTP-Method-Override")
 	out.Header.Del("X-Method-Override")
 	out.Header.Set("Prefer", `IdType="ImmutableId"`)
+	if strings.HasSuffix(out.URL.Path, "/messages/delta") {
+		out.Header.Add("Prefer", "odata.maxpagesize=50")
+	}
 	return t.next.RoundTrip(out)
 }
 
@@ -193,15 +231,18 @@ func safeTokenError(ctx context.Context, err error) error {
 
 const maxGraphResponse = 12 << 20
 
+// RejectedTokenRefresher refreshes credentials after Graph rejected an
+// unexpired access token. DeviceAuth implements it.
+type RejectedTokenRefresher interface {
+	RefreshRejected(ctx context.Context, expected Mailbox, rejected string) (string, error)
+}
+
 func (g *Graph) get(ctx context.Context, target string, expected Mailbox, out any) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
-	if err != nil || !allowedGraphURL(req.URL) {
-		return &Failure{Kind: FailureGuard}
-	}
 	if g == nil || g.tokens == nil {
 		return &Failure{Kind: FailureNotConfigured}
 	}
 	var token string
+	var err error
 	if source, ok := g.tokens.(MailboxTokenSource); ok && expected != (Mailbox{}) {
 		token, err = source.TokenForMailbox(ctx, expected)
 	} else {
@@ -209,6 +250,25 @@ func (g *Graph) get(ctx context.Context, target string, expected Mailbox, out an
 	}
 	if err != nil {
 		return safeTokenError(ctx, err)
+	}
+	err = g.getWith(ctx, target, token, out)
+	var failure *Failure
+	refresher, ok := g.tokens.(RejectedTokenRefresher)
+	if !ok || !errors.As(err, &failure) || failure.Status != http.StatusUnauthorized {
+		return err
+	}
+	// Story 37: one controlled refresh, then one retry; never a loop.
+	fresh, refreshErr := refresher.RefreshRejected(ctx, expected, token)
+	if refreshErr != nil {
+		return safeTokenError(ctx, refreshErr)
+	}
+	return g.getWith(ctx, target, fresh, out)
+}
+
+func (g *Graph) getWith(ctx context.Context, target, token string, out any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil || !allowedGraphURL(req.URL) {
+		return &Failure{Kind: FailureGuard}
 	}
 	if token == "" || strings.ContainsAny(token, "\r\n\t ") {
 		return &Failure{Kind: FailureReauth}
@@ -249,6 +309,8 @@ func graphFailure(status int, wait time.Duration) *Failure {
 		f.Kind = FailureDenied
 	case status == http.StatusNotFound:
 		f.Kind = FailureMissing
+	case status == http.StatusGone:
+		f.Kind = FailureResync
 	case status == http.StatusTooManyRequests:
 		f.Kind = FailureThrottled
 	case status == http.StatusRequestTimeout || status >= 500:

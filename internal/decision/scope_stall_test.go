@@ -35,14 +35,17 @@ func (stallTokens) Mailbox(context.Context) (mailsync.Mailbox, error) {
 // an intake page stalls until Codex returns (up to the runner deadline).
 func TestTARGETEDScopeChangeDuringAnalysisDoesNotStallIntake(t *testing.T) {
 	ctx := t.Context()
-	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "data"), audit.Schema, mailsync.Schema)
+	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "data"), audit.Schema, mailsync.Schema, mailsync.SyncSchema, mailsync.BoundarySchema)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
 	at := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
 	graph := mailsync.NewGraph(stallTokens{}, stallTransport(func(req *http.Request) (*http.Response, error) {
-		raw := fmt.Sprintf(`{"value":[{"id":"Origin","changeKey":"v1","subject":"Settle order","from":{"emailAddress":{"address":"requester@example.invalid"}},"internetMessageId":"<origin@example.invalid>","receivedDateTime":%q,"sentDateTime":%q}]}`, at, at)
+		if req.URL.Path == "/v1.0/me/mailFolders/sentitems" {
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"id":"sentitems"}`))}, nil
+		}
+		raw := fmt.Sprintf(`{"value":[{"id":"Origin","changeKey":"v1","subject":"Settle order","from":{"emailAddress":{"address":"requester@example.invalid"}},"internetMessageId":"<origin@example.invalid>","receivedDateTime":%q,"sentDateTime":%q}],"@odata.deltaLink":"https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=t1"}`, at, at)
 		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(raw))}, nil
 	}))
 	mail := mailsync.New(db, graph, nil)

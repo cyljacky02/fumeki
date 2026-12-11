@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client'
 import { APIError, request, sessionToken, storeSession } from './api'
 import type { Session } from './api'
 import { Cases, CaseScreen } from './cases'
+import { SystemHealth } from './health'
 import { MailDetail, MailInbox } from './mail'
 import { RegistryScreen } from './registry'
 import { ReviewQueue } from './review'
@@ -12,6 +13,7 @@ import './styles.css'
 
 const pages = [
   ['setup', 'Setup & Doctor'],
+  ['health', 'System Health'],
   ['mail', 'Mail Inbox'],
   ['review', 'Review Queue'],
   ['cases', 'Mail Cases'],
@@ -81,6 +83,7 @@ function Workspace({ csrf, onSignOut }: { csrf: string; onSignOut: () => void })
     <main className="shell-width workspace" id="main">
       <Failure error={logout.error} />
       {page === 'setup' ? <Setup csrf={csrf} />
+        : page === 'health' ? <SystemHealth csrf={csrf} />
         : page === 'mail' ? id ? <MailDetail key={id} id={id} csrf={csrf} /> : <MailInbox />
         : page === 'review' ? <ReviewQueue key={id || 'queue'} id={id} csrf={csrf} />
         : page === 'cases' ? id ? <CaseScreen key={id} id={id} csrf={csrf} /> : <Cases />

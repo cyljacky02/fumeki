@@ -60,9 +60,14 @@ type harness struct {
 }
 
 func newHarness(t *testing.T, source mailsync.MailSource, clock *testClock) *harness {
+	return newHarnessRunner(t, source, clock, "")
+}
+
+// newHarnessRunner configures the Codex runner (a codexstub path or empty).
+func newHarnessRunner(t *testing.T, source mailsync.MailSource, clock *testClock, codexPath string) *harness {
 	t.Helper()
 	h := &harness{t: t, dir: filepath.Join(t.TempDir(), "data"), clock: clock, source: source}
-	h.runner = decision.RunnerConfig{DataDir: h.dir}
+	h.runner = decision.RunnerConfig{DataDir: h.dir, CodexPath: codexPath}
 	h.open()
 	t.Cleanup(h.close)
 	return h

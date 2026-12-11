@@ -93,7 +93,9 @@ func TestTARGETEDCodexHangDoesNotStallMailSync(t *testing.T) {
 	a := h.evidenceReady("A")
 	h.api.call("POST", "/registry", `{"systems":[{"name":"Billing","primary_owner":{"name":"Alice"}}]}`, 201, nil)
 	h.api.call("POST", "/mail/"+a.Item.ID+"/analyze", `{}`, 202, nil)
-	awaitFor(t, 10*time.Second, func() bool { return h.count(`SELECT count(*) FROM jobs WHERE kind='analysis' AND state='running'`) == 1 })
+	awaitFor(t, 10*time.Second, func() bool {
+		return h.count(`SELECT count(*) FROM jobs WHERE kind='analysis' AND state='running'`) == 1
+	})
 
 	for i, id := range []string{"B", "C"} {
 		g.Add(graphMail(id, "inbox", h.clock.Now()))

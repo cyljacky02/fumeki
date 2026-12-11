@@ -34,11 +34,13 @@ type Item struct {
 	Received         time.Time
 	Sent             time.Time
 	Modified         time.Time
-	Draft            bool
-	ChangeKey        string
-	Body             string
-	HTML             bool
-	Attachments      []Attachment
+	// Created is preserved by Move and new for a copy (Add).
+	Created     time.Time
+	Draft       bool
+	ChangeKey   string
+	Body        string
+	HTML        bool
+	Attachments []Attachment
 	// HiddenFromScan injects an item the incremental scan misses but the
 	// independent reconciliation enumeration still sees.
 	HiddenFromScan bool
@@ -86,6 +88,9 @@ func (f *FakeOutlook) Add(it *Item) *Item {
 func (f *FakeOutlook) addLocked(it *Item) {
 	if it.Modified.IsZero() {
 		it.Modified = f.Now()
+	}
+	if it.Created.IsZero() {
+		it.Created = it.Modified
 	}
 	if it.ChangeKey == "" {
 		it.ChangeKey = "ck-1"
@@ -174,6 +179,7 @@ type message struct {
 	IsDraft          bool   `json:"is_draft"`
 	HasAttachments   bool   `json:"has_attachments"`
 	FolderID         string `json:"folder_id,omitempty"`
+	CreatedAt        string `json:"created_at,omitempty"`
 }
 
 func utc(t time.Time) string {
@@ -185,7 +191,7 @@ func utc(t time.Time) string {
 
 func toMessage(it *Item) message {
 	return message{ID: it.ID, ChangeKey: it.ChangeKey, Subject: it.Subject, Sender: it.Sender, MessageID: it.MessageID, InReplyTo: it.InReplyTo,
-		TransportHeaders: it.TransportHeaders, SentAt: utc(it.Sent), ReceivedAt: utc(it.Received), IsDraft: it.Draft, HasAttachments: len(it.Attachments) > 0}
+		TransportHeaders: it.TransportHeaders, SentAt: utc(it.Sent), ReceivedAt: utc(it.Received), IsDraft: it.Draft, HasAttachments: len(it.Attachments) > 0, CreatedAt: utc(it.Created)}
 }
 
 func fail(kind, detail string) ([]byte, error) {

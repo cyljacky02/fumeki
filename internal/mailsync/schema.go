@@ -110,6 +110,7 @@ CREATE TABLE mail_reconcile_seen (
 const BoundarySchema = `
 ALTER TABLE mail_folder_progress ADD COLUMN retry_at TEXT NOT NULL DEFAULT '';
 ALTER TABLE mail_folder_progress ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE mailbox_items ADD COLUMN source_created_at TEXT NOT NULL DEFAULT '';
 CREATE TABLE mail_scope_folder_policy (
   scope_id TEXT NOT NULL REFERENCES mail_scope_versions(id), folder_id TEXT NOT NULL COLLATE BINARY,
   event_field TEXT NOT NULL CHECK(event_field IN ('received','sent')), recorded_at TEXT NOT NULL,

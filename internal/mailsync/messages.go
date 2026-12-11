@@ -24,7 +24,10 @@ type graphMessage struct {
 	Received          string       `json:"receivedDateTime"`
 	IsDraft           bool         `json:"isDraft"`
 	HasAttachments    bool         `json:"hasAttachments"`
-	Removed           *struct {
+	// Created is the source creation time (Classic Outlook CreationTime):
+	// preserved by a move, new for a copy (move-detection evidence).
+	Created string `json:"-"`
+	Removed *struct {
 		Reason string `json:"reason"`
 	} `json:"@removed,omitempty"`
 	Attachments []AttachmentMeta `json:"-"`

@@ -298,3 +298,41 @@ func TestTARGETEDCOMBackfillAgeingCacheAndUnavailability(t *testing.T) {
 		t.Fatalf("poll after restart = %+v", p)
 	}
 }
+
+// TARGETED (P06, stories 19/20/25): the original moves to an unselected
+// folder (its EntryID changes, so the old ID is gone) and a distinct copy
+// with the same Message-ID, sender and sent time appears in a selected
+// folder. The copy must stay a distinct Mailbox Item; the original keeps
+// its row, evidence and case link.
+func TestTARGETEDCOMCopyIsNotConflatedWithMovedOriginal(t *testing.T) {
+	h, fake := comHarness(t)
+	now := h.clock.Now()
+	fake.Add(comMail("00X", comInbox, "Original", now.Add(-time.Hour)))
+	h.setScope(7, comInbox, comSent)
+	h.startWorkers()
+	h.waitRound(h.tick().Poll.ID, "complete")
+	x := h.itemID("00X")
+	h.evidenceReady("00X")
+	var receipt cases.Receipt
+	h.api.call("POST", "/cases/commit", fmt.Sprintf(`{"kind":"create","idempotency_key":"case-x","mail_id":%q,"fields":{"title":"Track X"},"reason":"operator confirmed"}`, x), 200, &receipt)
+
+	h.clock.Advance(time.Minute)
+	fake.Move("00X", comOther, "00X2") // original now in an unselected folder
+	copyItem := comMail("00X3", comSent, "Original", now.Add(-time.Hour))
+	copyItem.MessageID = "<00X@example.invalid>"
+	fake.Add(copyItem) // a copy: new EntryID and new creation time
+	h.clock.Advance(5 * time.Minute)
+	h.waitRound(h.tick().Poll.ID, "complete")
+
+	if id := h.itemID("00X"); id != x {
+		t.Fatal("original row lost its source ID")
+	}
+	if id := h.itemID("00X3"); id == x {
+		t.Fatal("a distinct copy was conflated with the moved original")
+	}
+	var current cases.Detail
+	h.api.call("GET", "/cases/"+receipt.CaseID, "", 200, &current)
+	if len(current.Links) != 1 || current.Links[0].Mail.ID != x {
+		t.Fatalf("case link = %+v", current.Links)
+	}
+}

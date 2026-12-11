@@ -118,6 +118,7 @@ function MessageJson($m, [string]$recStr, [string]$sentStr) {
     received_at         = $recStr
     is_draft            = SafeIsDraft $m
     has_attachments     = HasAttachments $m
+    created_at          = SafeUtc $m.CreationTime
   }
 }
 

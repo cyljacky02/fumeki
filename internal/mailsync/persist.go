@@ -110,9 +110,9 @@ func persistItem(ctx context.Context, tx *sql.Tx, mailbox Mailbox, roundID, fold
 	case errors.Is(err, sql.ErrNoRows):
 		m.Fingerprint = digest
 		out.New = true
-		_, err = tx.ExecContext(ctx, `INSERT INTO mailbox_items(id,tenant_id,mailbox_id,immutable_id,fingerprint,change_key,subject,sender,internet_message_id,web_link,sent_at,received_at,candidate,reason,first_seen_at,last_seen_at,business_digest,has_attachments)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			m.ID, mailbox.TenantID, mailbox.ID, msg.ID, m.Fingerprint, msg.ChangeKey, m.Subject, m.Sender, m.InternetMessageID, m.WebLink, timestamp(m.SentAt), timestamp(m.ReceivedAt), m.Candidate, m.Reason, at, at, digest, m.HasAttachments)
+		_, err = tx.ExecContext(ctx, `INSERT INTO mailbox_items(id,tenant_id,mailbox_id,immutable_id,fingerprint,change_key,subject,sender,internet_message_id,web_link,sent_at,received_at,candidate,reason,first_seen_at,last_seen_at,business_digest,has_attachments,source_created_at)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			m.ID, mailbox.TenantID, mailbox.ID, msg.ID, m.Fingerprint, msg.ChangeKey, m.Subject, m.Sender, m.InternetMessageID, m.WebLink, timestamp(m.SentAt), timestamp(m.ReceivedAt), m.Candidate, m.Reason, at, at, digest, m.HasAttachments, timestamp(parseTime(msg.Created)))
 	case err == nil && lastSeen > at:
 		// A newer observation was committed after this one was read: keep
 		// the newer item state and report the current row (P02).
@@ -131,8 +131,10 @@ func persistItem(ctx context.Context, tx *sql.Tx, mailbox Mailbox, roundID, fold
 			m.Fingerprint = digest
 			out.Changed = true
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE mailbox_items SET fingerprint=?,change_key=?,subject=?,sender=?,internet_message_id=?,web_link=?,sent_at=?,received_at=?,candidate=?,reason=?,last_seen_at=?,business_digest=?,has_attachments=? WHERE id=?`,
-			m.Fingerprint, msg.ChangeKey, m.Subject, m.Sender, m.InternetMessageID, m.WebLink, timestamp(m.SentAt), timestamp(m.ReceivedAt), m.Candidate, m.Reason, at, digest, m.HasAttachments, m.ID)
+		_, err = tx.ExecContext(ctx, `UPDATE mailbox_items SET fingerprint=?,change_key=?,subject=?,sender=?,internet_message_id=?,web_link=?,sent_at=?,received_at=?,candidate=?,reason=?,last_seen_at=?,business_digest=?,has_attachments=?,
+			source_created_at=CASE WHEN ?<>'' THEN ? ELSE source_created_at END WHERE id=?`,
+			m.Fingerprint, msg.ChangeKey, m.Subject, m.Sender, m.InternetMessageID, m.WebLink, timestamp(m.SentAt), timestamp(m.ReceivedAt), m.Candidate, m.Reason, at, digest, m.HasAttachments,
+			timestamp(parseTime(msg.Created)), timestamp(parseTime(msg.Created)), m.ID)
 	}
 	if err != nil {
 		return observation{}, err
@@ -189,7 +191,7 @@ func eventTime(field string, received, sent time.Time) time.Time {
 // active folder membership. Exactly one match is required.
 func moveCandidate(ctx context.Context, q interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
-}, mailbox Mailbox, msg graphMessage) (id, sourceID string, active bool, err error) {
+}, mailbox Mailbox, msg graphMessage) (id, sourceID, created string, err error) {
 	msgID := strings.TrimSpace(msg.InternetMessageID)
 	sender := msg.From.Email.Address
 	if sender == "" {
@@ -197,26 +199,26 @@ func moveCandidate(ctx context.Context, q interface {
 	}
 	sent := parseTime(msg.Sent)
 	if msgID == "" || sender == "" || sent.IsZero() {
-		return "", "", false, nil
+		return "", "", "", nil
 	}
-	rows, err := q.QueryContext(ctx, `SELECT m.id,m.immutable_id,EXISTS(SELECT 1 FROM mail_folder_memberships f WHERE f.item_id=m.id AND f.removed_at='')
+	rows, err := q.QueryContext(ctx, `SELECT m.id,m.immutable_id,m.source_created_at
 		FROM mailbox_items m WHERE m.tenant_id=? AND m.mailbox_id=? AND m.internet_message_id=? AND m.sent_at=? AND lower(m.sender)=lower(?) AND m.immutable_id<>? LIMIT 2`,
 		mailbox.TenantID, mailbox.ID, msgID, timestamp(sent), sender, msg.ID)
 	if err != nil {
-		return "", "", false, err
+		return "", "", "", err
 	}
 	defer rows.Close()
 	var n int
 	for rows.Next() {
 		n++
-		if err := rows.Scan(&id, &sourceID, &active); err != nil {
-			return "", "", false, err
+		if err := rows.Scan(&id, &sourceID, &created); err != nil {
+			return "", "", "", err
 		}
 	}
 	if err := rows.Err(); err != nil || n != 1 {
-		return "", "", false, err
+		return "", "", "", err
 	}
-	return id, sourceID, active, nil
+	return id, sourceID, created, nil
 }
 
 // detectMoves applies the Classic Outlook COM move rule (ADR 0013 addendum)
@@ -239,11 +241,14 @@ func (s *Service) detectMoves(ctx context.Context, src MailSource, mailbox Mailb
 		if known > 0 {
 			continue
 		}
-		id, oldID, _, err := moveCandidate(ctx, s.db.Read, mailbox, msg)
+		id, oldID, created, err := moveCandidate(ctx, s.db.Read, mailbox, msg)
 		if err != nil {
 			return nil, err
 		}
-		if id == "" || claimed[id] {
+		// A move preserves the source creation time; a copy gets a new one.
+		// Without matching creation evidence the observation stays a
+		// distinct item (ambiguity is never resolved by conflation).
+		if id == "" || claimed[id] || created == "" || created != timestamp(parseTime(msg.Created)) {
 			continue
 		}
 		_, err = src.item(ctx, mailbox, oldID)

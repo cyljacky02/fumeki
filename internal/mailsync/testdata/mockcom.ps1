@@ -96,6 +96,7 @@ foreach ($it in $mock.items) {
     Class                = $class
     MessageClass         = $(if ($class -eq 43) { 'IPM.Note' } else { 'IPM.Appointment' })
     LastModificationTime = MockTime $it.modified
+    CreationTime         = MockTime $(if ($it.created) { $it.created } else { $it.modified })
     ReceivedTime         = MockTime $it.received
     SentOn               = MockTime $it.sent
     Subject              = [string]$it.subject

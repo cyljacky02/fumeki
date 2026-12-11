@@ -158,6 +158,7 @@ func comMessage(m outlookRawMessage) (graphMessage, error) {
 		IsDraft:           m.IsDraft,
 		HasAttachments:    m.HasAttachments,
 		Headers:           headers,
+		Created:           m.CreatedAt,
 	}
 	gm.From.Email.Address = m.Sender
 	return gm, nil

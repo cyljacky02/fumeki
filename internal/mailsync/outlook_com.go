@@ -90,6 +90,7 @@ type outlookRawMessage struct {
 	IsDraft           bool   `json:"is_draft"`
 	HasAttachments    bool   `json:"has_attachments"`
 	FolderID          string `json:"folder_id,omitempty"`
+	CreatedAt         string `json:"created_at,omitempty"`
 }
 
 type outlookMessagesResponse struct {

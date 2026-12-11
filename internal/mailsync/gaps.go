@@ -77,11 +77,6 @@ func (s *Service) Gaps(ctx context.Context, actor access.Actor) ([]Gap, error) {
 // folder. A zero start defaults to the rolling window start; every start is
 // clamped to the window because nothing earlier is observed anyway.
 func (s *Service) openGapTx(ctx context.Context, tx *sql.Tx, r *roundRun, folder, kind string, start, end time.Time, detail string, openEnded bool) error {
-	var open int
-	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM mail_sync_gaps g WHERE g.scope_id=? AND g.folder_id=? AND g.kind=?
-		AND NOT EXISTS (SELECT 1 FROM mail_sync_gap_resolutions x WHERE x.gap_id=g.id)`, r.ScopeID, folder, kind).Scan(&open); err != nil || open > 0 {
-		return err
-	}
 	scope, err := latestScope(ctx, tx)
 	if err != nil {
 		return err
@@ -94,6 +89,18 @@ func (s *Service) openGapTx(ctx context.Context, tx *sql.Tx, r *roundRun, folder
 		end = time.Time{}
 	} else if end.IsZero() {
 		end = now
+	}
+	// Deduplicate only against an open gap of the same kind whose interval
+	// overlaps this one; a historical remainder never hides a new gap.
+	newEnd := "9999"
+	if !end.IsZero() {
+		newEnd = timestamp(end)
+	}
+	var open int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM mail_sync_gaps g WHERE g.scope_id=? AND g.folder_id=? AND g.kind=?
+		AND NOT EXISTS (SELECT 1 FROM mail_sync_gap_resolutions x WHERE x.gap_id=g.id)
+		AND g.interval_start < ? AND (g.interval_end='' OR g.interval_end > ?)`, r.ScopeID, folder, kind, newEnd, timestamp(start)).Scan(&open); err != nil || open > 0 {
+		return err
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO mail_sync_gaps(id,tenant_id,mailbox_id,scope_id,folder_id,kind,interval_start,interval_end,opened_at,round_id,detail) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
 		opaqueID(), scope.mailbox.TenantID, scope.mailbox.ID, r.ScopeID, folder, kind, timestamp(start), timestamp(end), timestamp(now), r.ID, detail)

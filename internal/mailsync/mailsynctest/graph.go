@@ -211,6 +211,9 @@ func (g *FakeGraph) RoundTrip(req *http.Request) (*http.Response, error) {
 	q := req.URL.Query()
 	switch {
 	case len(parts) == 5 && parts[3] == "mailFolders" && parts[4] == "sentitems":
+		if g.SentFolder == "" {
+			return reply(404, nil, map[string]any{}), nil
+		}
 		return reply(200, nil, map[string]any{"id": g.SentFolder}), nil
 	case len(parts) == 7 && parts[3] == "mailFolders" && parts[5] == "messages" && parts[6] == "delta":
 		return g.delta(parts[4], q), nil

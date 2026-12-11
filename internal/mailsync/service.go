@@ -147,6 +147,18 @@ func insertFolderPolicyTx(ctx context.Context, tx *sql.Tx, scope Scope, sentFold
 	return nil
 }
 
+// resolveSentFolder returns the Sent Items folder ID, or "" when the store
+// has none (for example a PST archive); then every folder uses received
+// time. Any other failure fails closed.
+func resolveSentFolder(ctx context.Context, src MailSource, m Mailbox) (string, error) {
+	id, err := src.sentFolderID(ctx, m)
+	var failure *Failure
+	if errors.As(err, &failure) && failure.Kind == FailureMissing {
+		return "", nil
+	}
+	return id, err
+}
+
 // ensureFolderPolicy resolves the Sent Items folder for a scope recorded
 // before the policy existed. It fails closed when the source cannot tell.
 func (s *Service) ensureFolderPolicy(ctx context.Context, scope Scope) error {
@@ -157,7 +169,7 @@ func (s *Service) ensureFolderPolicy(ctx context.Context, scope Scope) error {
 	if err != nil {
 		return err
 	}
-	sent, err := src.sentFolderID(ctx, scope.mailbox)
+	sent, err := resolveSentFolder(ctx, src, scope.mailbox)
 	if err != nil {
 		return err
 	}
@@ -267,7 +279,7 @@ func (s *Service) SetScope(ctx context.Context, actor access.Actor, in ScopeInpu
 	if err != nil {
 		return Scope{}, err
 	}
-	sentFolder, err := src.sentFolderID(ctx, m)
+	sentFolder, err := resolveSentFolder(ctx, src, m)
 	if err != nil {
 		return Scope{}, err
 	}

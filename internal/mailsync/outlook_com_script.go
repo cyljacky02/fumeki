@@ -286,7 +286,13 @@ try {
     }
     'sentfolder' {
       $st = $ns.GetStoreFromID([string]$req.store_id)
-      $f = $st.GetDefaultFolder(5)
+      $f = $null
+      try { $f = $st.GetDefaultFolder(5) } catch { $f = $null }
+      if ($null -eq $f) {
+        # A store without Sent Items (for example a PST archive).
+        Emit ([pscustomobject]@{ ok = $false; error_kind = 'not_found'; detail = 'store has no Sent Items folder' })
+        break
+      }
       Emit ([pscustomobject]@{ ok = $true; folder_id = [string]$f.EntryID })
     }
     'item' {

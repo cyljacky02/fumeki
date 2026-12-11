@@ -330,7 +330,7 @@ func (s *Service) matchingReconcileTx(ctx context.Context, tx *sql.Tx, scope Sco
 	for _, r := range candidates {
 		sameWindow := r.WindowStart.Equal(start) && r.WindowEnd.Equal(end)
 		if rolling {
-			sameWindow = r.WindowEnd.Sub(r.WindowStart) == span && end.Sub(r.WindowEnd) <= 15*time.Minute
+			sameWindow = r.WindowEnd.Sub(r.WindowStart) == span && end.Sub(r.WindowEnd) <= rollingTolerance
 		}
 		if !sameWindow {
 			continue
@@ -573,10 +573,17 @@ func (s *Service) boundary(scope Scope) boundary {
 func (s *Service) commitObserved(ctx context.Context, tx *sql.Tx, r *roundRun, pc pageContext, folder string, messages []graphMessage, rebind map[string]*rebindTarget, observedAt time.Time) (added, updated int, err error) {
 	in := s.boundary(pc.scope)
 	field := pc.scope.field(folder)
+	// A successful page clears this folder's transient retry state.
+	if _, err := tx.ExecContext(ctx, `UPDATE mail_folder_progress SET attempts=0,retry_at='' WHERE round_id=? AND folder_id=?`, r.ID, folder); err != nil {
+		return 0, 0, err
+	}
 	for _, msg := range messages {
 		obs, err := persistItem(ctx, tx, pc.mailbox, r.ID, folder, msg, observedAt, field, in, rebind[msg.ID])
 		if err != nil {
 			return 0, 0, err
+		}
+		if obs.Item.ID == "" {
+			continue // superseded by a newer observation; nothing written
 		}
 		switch {
 		case obs.New:
@@ -597,10 +604,12 @@ func (s *Service) commitObserved(ctx context.Context, tx *sql.Tx, r *roundRun, p
 // touched; an item left with no active membership gets its Classification
 // Record when the round completes (so a move seen as remove-then-add inside
 // one round records nothing).
-func (s *Service) commitRemoved(ctx context.Context, tx *sql.Tx, r *roundRun, pc pageContext, folder string, removals []removal) (int, error) {
+func (s *Service) commitRemoved(ctx context.Context, tx *sql.Tx, r *roundRun, pc pageContext, folder string, removals []removal, observedAt time.Time) (int, error) {
 	var removed int
 	for _, rm := range removals {
-		itemID, err := removeMembership(ctx, tx, pc.mailbox, r.ID, folder, rm, s.Now())
+		// Stamped with the observation that proved the removal, so a later
+		// observation of the item can supersede it (P02).
+		itemID, err := removeMembership(ctx, tx, pc.mailbox, r.ID, folder, rm, observedAt)
 		if err != nil {
 			return 0, err
 		}
@@ -761,16 +770,18 @@ func (s *Service) ReopenRoundTx(ctx context.Context, tx *sql.Tx, roundID string)
 	if err != nil {
 		return err
 	}
-	if r.State != "blocked" || r.ScopeID != scope.ID {
+	if (r.State != "blocked" && r.State != "retry_wait") || r.ScopeID != scope.ID {
 		return ErrRoundNotRetryable
 	}
 	if pollClass(r.Kind) {
-		var active int
-		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM mail_intake_rounds x JOIN mail_intake_events e ON e.seq=(SELECT seq FROM mail_intake_events WHERE round_id=x.id ORDER BY seq DESC LIMIT 1)
-			WHERE x.scope_id=? AND x.kind IN ('poll','baseline') AND x.id<>? AND e.state IN ('queued','running','retry_wait')`, r.ScopeID, r.ID).Scan(&active); err != nil {
+		// Any newer poll (active or finished) owns a newer cursor; resuming
+		// an older round's paging cursor would regress the checkpoint.
+		var newer int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM mail_intake_rounds x WHERE x.scope_id=? AND x.kind IN ('poll','baseline')
+			AND x.seq>(SELECT seq FROM mail_intake_rounds WHERE id=?)`, r.ScopeID, r.ID).Scan(&newer); err != nil {
 			return err
 		}
-		if active > 0 {
+		if newer > 0 {
 			return ErrRoundNotRetryable
 		}
 	}
@@ -806,8 +817,29 @@ func (s *Service) waitForFolders(ctx context.Context, r *roundRun) (bool, error)
 	if err := s.db.Write(ctx, func(tx *sql.Tx) error { return s.recordRound(ctx, tx, r.ID, "retry_wait", reason, at) }); err != nil {
 		return true, err
 	}
-	return true, &Failure{Kind: FailureKind(reason), RetryAfter: max(at.Sub(s.Now()), time.Second)}
+	return true, &FolderBackoffError{Reason: reason, RetryAfter: max(at.Sub(s.Now()), time.Second)}
 }
+
+// FolderBackoffError reports a round waiting only for folders that are
+// backing off after their own transient failures. Folder retries are bounded
+// per folder, so the worker reschedules without spending job attempts.
+type FolderBackoffError struct {
+	Reason     string
+	RetryAfter time.Duration
+}
+
+func (e *FolderBackoffError) Error() string {
+	return "mail round waiting for folder retry: " + e.Reason
+}
+
+// IsRoundJob reports whether a job kind carries a mail round.
+func IsRoundJob(kind string) bool {
+	return kind == "intake" || kind == "backfill" || kind == "reconcile"
+}
+
+// rollingTolerance is how far a rolling-window reconciliation request may
+// trail an active one and still be the same request.
+const rollingTolerance = 15 * time.Minute
 
 // folderRetryDelay is capped exponential backoff for one folder.
 func folderRetryDelay(attempts int, after time.Duration) time.Duration {

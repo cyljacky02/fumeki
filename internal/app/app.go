@@ -261,8 +261,6 @@ func (a *App) settleAbandonedRounds(ctx context.Context) error {
 	return nil
 }
 
-var mailRoundJobs = map[string]bool{"intake": true, "backfill": true, "reconcile": true}
-
 // RetryJob is the operator requeue (story 43). For a mail round it reopens
 // the blocked round in the same transaction, so the worker resumes real work
 // instead of completing a no-op; rounds that may not be reopened (scope
@@ -278,7 +276,7 @@ func (a *App) RetryJob(ctx context.Context, actor access.Actor, id int64) error 
 			return err
 		}
 		kind = job.Kind
-		if mailRoundJobs[job.Kind] {
+		if mailsync.IsRoundJob(job.Kind) {
 			if err := a.Mail.ReopenRoundTx(ctx, tx, job.Key); err != nil {
 				return err
 			}
@@ -451,6 +449,10 @@ func workerError(err error, fallback string) error {
 	}
 	if errors.Is(err, mailsync.ErrIntakeBusy) {
 		return jobs.Retry(err, 5*time.Second)
+	}
+	var backoff *mailsync.FolderBackoffError
+	if errors.As(err, &backoff) {
+		return jobs.Defer(backoff, backoff.RetryAfter)
 	}
 	var blocked *mailsync.RoundBlockedError
 	if errors.As(err, &blocked) {

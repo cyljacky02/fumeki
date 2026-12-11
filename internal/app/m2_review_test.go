@@ -42,9 +42,9 @@ func TestTARGETEDFolderLocalRetryDoesNotStallHealthyFolder(t *testing.T) {
 	h.clock.Advance(5 * time.Minute)
 	poll := h.tick().Poll
 	_, err := h.runRound(poll.ID)
-	var failure *mailsync.Failure
-	if !errors.As(err, &failure) || !failure.Retryable() {
-		t.Fatalf("round with a failing folder = %v, want a retryable failure", err)
+	var backoff *mailsync.FolderBackoffError
+	if !errors.As(err, &backoff) || backoff.RetryAfter <= 0 {
+		t.Fatalf("round with a failing folder = %v, want a folder backoff", err)
 	}
 	if h.lastComplete("archive") == before || h.count(`SELECT count(*) FROM mailbox_items WHERE immutable_id='C'`) != 1 {
 		t.Fatal("healthy folder did not advance while another folder was failing")
@@ -141,6 +141,19 @@ func TestTARGETEDPartialGapCoverageIsNotCertified(t *testing.T) {
 	health := h.health()
 	if len(health.Sync.OpenGaps) != 0 || len(health.Sync.HistoricalGaps) != 1 {
 		t.Fatalf("health gaps: open %+v historical %+v", health.Sync.OpenGaps, health.Sync.HistoricalGaps)
+	}
+	// A historical remainder must not suppress a new gap of the same kind
+	// (final review finding 1): a new inaccessible item opens a new gap.
+	g.Add(&mailsynctest.GraphItem{ID: "Locked2", Folder: "inbox", Subject: "locked2", Sender: requester, MessageID: "<locked2@example.invalid>",
+		Received: h.clock.Now().Add(-time.Hour), Sent: h.clock.Now().Add(-time.Hour), Body: "x", HiddenFromDelta: true, Forbidden: true})
+	var rec3 mailsync.Round
+	h.api.call("POST", "/mail/reconcile", `{}`, 202, &rec3)
+	if r, err := h.runRound(rec3.ID); err != nil || r.Unresolved != 1 {
+		t.Fatalf("third reconcile = %+v, %v", r, err)
+	}
+	health = h.health()
+	if len(health.Sync.OpenGaps) != 1 || health.Sync.Coverage.Status == mailsync.CoverageCovered {
+		t.Fatalf("new gap suppressed by a historical remainder: open %+v coverage %s", health.Sync.OpenGaps, health.Sync.Coverage.Status)
 	}
 }
 
@@ -364,4 +377,21 @@ func TestTARGETEDEvidenceNeverCommitsAgainstStaleObservation(t *testing.T) {
 	if err != nil || d.Revision == nil || *d.Revision.Subject != "Edited subject" || !strings.Contains(d.Revision.BodyText, "edited body") {
 		t.Fatalf("revision after the change = %+v, %v", d.Revision, err)
 	}
+}
+
+// TARGETED (final review 6): a store without a Sent Items folder (for
+// example a PST archive) can still be scoped; every folder uses received
+// time. Other lookup failures still fail closed.
+func TestTARGETEDStoreWithoutSentItemsCanBeScoped(t *testing.T) {
+	h, g := graphHarness(t)
+	g.SentFolder = ""
+	h.setScope(7, "inbox")
+	var scope mailsync.Scope
+	h.api.call("GET", "/scope", "", 200, &scope)
+	if scope.EventFields["inbox"] != "received" {
+		t.Fatalf("folder policy = %+v", scope.EventFields)
+	}
+	g.SentFolder = "sentitems"
+	g.Faults = []*mailsynctest.Fault{{Match: "/mailFolders/sentitems", Status: 503, Times: 1}}
+	h.api.call("POST", "/scope", `{"folder_ids":["inbox"],"days":3}`, 503, nil)
 }

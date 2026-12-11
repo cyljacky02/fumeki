@@ -80,10 +80,16 @@ func persistItem(ctx context.Context, tx *sql.Tx, mailbox Mailbox, roundID, fold
 	at := timestamp(observedAt)
 	var out observation
 	if rebind != nil {
-		var current string
-		err := tx.QueryRowContext(ctx, `SELECT immutable_id FROM mailbox_items WHERE id=? AND tenant_id=? AND mailbox_id=?`, rebind.itemID, mailbox.TenantID, mailbox.ID).Scan(&current)
+		var current, targetSeen string
+		err := tx.QueryRowContext(ctx, `SELECT immutable_id,last_seen_at FROM mailbox_items WHERE id=? AND tenant_id=? AND mailbox_id=?`, rebind.itemID, mailbox.TenantID, mailbox.ID).Scan(&current, &targetSeen)
 		if err != nil {
 			return observation{}, err
+		}
+		if targetSeen > at {
+			// The item was observed under its old ID after this observation:
+			// the move evidence is stale. Write nothing; the next round
+			// re-evaluates with fresh evidence.
+			return observation{}, nil
 		}
 		// Rebind only if nothing changed since the move was verified;
 		// otherwise keep the observation as a distinct item (never conflate).

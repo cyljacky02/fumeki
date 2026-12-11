@@ -43,6 +43,19 @@ func (r *retryable) Error() string               { return r.err.Error() }
 func (r *retryable) Unwrap() error               { return r.err }
 func Retry(err error, after time.Duration) error { return &retryable{err, after} }
 
+type deferred struct {
+	err   error
+	after time.Duration
+}
+
+func (d *deferred) Error() string { return d.err.Error() }
+func (d *deferred) Unwrap() error { return d.err }
+
+// Defer reschedules a job after a wait its owner bounds itself (for example
+// per-folder backoff inside a mail round) without spending the job's own
+// retry attempts.
+func Defer(err error, after time.Duration) error { return &deferred{err, after} }
+
 func Enqueue(ctx context.Context, tx *sql.Tx, kind, key string, payload any, priority int) error {
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -233,6 +246,14 @@ func RetryDelay(after time.Duration, attempts int) time.Duration {
 func complete(ctx context.Context, db *store.DB, j Job, workErr error, now time.Time) error {
 	var after int64
 	state, reason := "succeeded", ""
+	var wait *deferred
+	if errors.As(workErr, &wait) {
+		return db.Write(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `UPDATE jobs SET state='retry_wait',reason=?,available_at=?,lease_until=NULL,attempts=max(attempts-1,0) WHERE id=?`,
+				wait.Error(), now.Add(min(max(wait.after, time.Second), maxRetryAfter)).UnixMilli(), j.ID)
+			return err
+		})
+	}
 	if workErr != nil {
 		state = "needs_attention"
 		reason = workErr.Error()

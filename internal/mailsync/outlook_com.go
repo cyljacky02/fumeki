@@ -19,6 +19,9 @@ type outlookExecFunc func(ctx context.Context, req outlookRequest) ([]byte, erro
 type OutlookCOM struct {
 	storeID string
 	exec    outlookExecFunc
+	// scratch is a private directory under the data directory for
+	// attachments too large for PropertyAccessor (ADR 0013 addendum).
+	scratch string
 }
 
 type OutlookStore struct {
@@ -43,6 +46,7 @@ type outlookRequest struct {
 	AfterID         string `json:"after_id,omitempty"`
 	Limit           int64  `json:"limit,omitempty"`
 	AttachmentIndex int    `json:"attachment_index,omitempty"`
+	SaveDir         string `json:"save_dir,omitempty"`
 }
 
 type outlookStoresResponse struct {

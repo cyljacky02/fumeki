@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -218,7 +219,17 @@ func (o *OutlookCOM) attachment(ctx context.Context, expected Mailbox, folder, i
 	if !ok || err != nil || index < 1 || !validGraphID(folder) || !validGraphID(itemID) {
 		return nil, &Failure{Kind: FailureInvalid}
 	}
-	raw, err := o.call(ctx, outlookRequest{Op: "attachment", FolderID: folder, ItemID: itemID, AttachmentIndex: index, Limit: limit})
+	req := outlookRequest{Op: "attachment", FolderID: folder, ItemID: itemID, AttachmentIndex: index, Limit: limit}
+	if o.scratch != "" {
+		// One private directory per request, removed after the read.
+		dir, err := os.MkdirTemp(o.scratch, "read-")
+		if err != nil {
+			return nil, &Failure{Kind: FailureUnavailable, Detail: "attachment scratch directory unavailable"}
+		}
+		defer os.RemoveAll(dir)
+		req.SaveDir = dir
+	}
+	raw, err := o.call(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -237,6 +248,16 @@ func (o *OutlookCOM) attachment(ctx context.Context, expected Mailbox, folder, i
 		return nil, ErrAttachmentTooLarge
 	}
 	return data, nil
+}
+
+// SetScratchDir sets the private directory used for large attachment reads
+// and sweeps anything a crashed read left behind (call at startup).
+func (o *OutlookCOM) SetScratchDir(dir string) error {
+	o.scratch = dir
+	if err := os.RemoveAll(dir); err != nil {
+		return err
+	}
+	return os.MkdirAll(dir, 0o700)
 }
 
 // Outlook Namespace.ExchangeConnectionMode values that mean the local cache

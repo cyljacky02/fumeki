@@ -14,7 +14,12 @@ class MockAccessor {
   [hashtable]$Props
   MockAccessor([hashtable]$p) { $this.Props = $p }
   [object] GetProperty([string]$uri) {
-    if ($this.Props.ContainsKey($uri)) { return $this.Props[$uri] }
+    if ($this.Props.ContainsKey($uri)) {
+      $v = $this.Props[$uri]
+      # Documented limitation: large binary properties cannot be read.
+      if ($v -is [byte[]] -and $v.Length -gt 4088) { throw "out of memory" }
+      return $v
+    }
     throw "property not found"
   }
 }
@@ -80,7 +85,9 @@ foreach ($it in $mock.items) {
       'http://schemas.microsoft.com/mapi/proptag/0x37010102' = $bytes
     }
     if ($a.inline) { $ap['http://schemas.microsoft.com/mapi/proptag/0x3712001F'] = 'cid@x' }
-    $atts.Add([pscustomobject]@{ FileName = [string]$a.name; Size = $bytes.Length; Type = $(if ($a.embedded) { 5 } else { 1 }); PropertyAccessor = [MockAccessor]::new($ap) })
+    $att = [pscustomobject]@{ FileName = [string]$a.name; Size = $bytes.Length; Type = $(if ($a.embedded) { 5 } else { 1 }); PropertyAccessor = [MockAccessor]::new($ap); Data = $bytes }
+    $att | Add-Member -MemberType ScriptMethod -Name SaveAsFile -Value { param($path) [IO.File]::WriteAllBytes($path, $this.Data) }
+    $atts.Add($att)
   }
   $class = 43
   if ($it.class) { $class = [int]$it.class }

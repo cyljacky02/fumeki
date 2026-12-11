@@ -88,7 +88,11 @@ func TestTARGETEDRealCOMScriptAgainstMockObjectModel(t *testing.T) {
 		state.Items = append(state.Items, &mockCOMItem{ID: fmt.Sprintf("00I%03d", i), Folder: "00F1", Subject: fmt.Sprintf("Item %d", i), Sender: "s@example.invalid",
 			MessageID: fmt.Sprintf("<i%d@example.invalid>", i), ChangeKey: "k1", Received: ts(-time.Hour), Sent: ts(-time.Hour), Modified: ts(time.Duration(i-60) * time.Minute), Body: "body"})
 	}
-	state.Items[0].Attachments = []mockCOMAttach{{Name: "a.txt", ContentType: "text/plain", Data: base64.StdEncoding.EncodeToString([]byte("hello attachment"))}}
+	large := bytes.Repeat([]byte("0123456789"), 2000) // 20 KB: beyond PropertyAccessor
+	state.Items[0].Attachments = []mockCOMAttach{
+		{Name: "a.txt", ContentType: "text/plain", Data: base64.StdEncoding.EncodeToString([]byte("hello attachment"))},
+		{Name: "large.bin", ContentType: "application/octet-stream", Data: base64.StdEncoding.EncodeToString(large)},
+	}
 	state.Items = append(state.Items,
 		&mockCOMItem{ID: "00OLD", Folder: "00F1", Subject: "old", Sender: "s@example.invalid", ChangeKey: "k1", Received: ts(-40 * 24 * time.Hour), Sent: ts(-40 * 24 * time.Hour), Modified: ts(-time.Minute), Body: "old"},
 		&mockCOMItem{ID: "00APPT", Folder: "00F1", Subject: "meeting", Class: 26, ChangeKey: "k1", Received: ts(-time.Hour), Modified: ts(-time.Minute)})
@@ -115,6 +119,10 @@ func TestTARGETEDRealCOMScriptAgainstMockObjectModel(t *testing.T) {
 		return bytes.TrimSpace(out), nil
 	}
 	o := NewOutlookCOMWithExec("00STORE", runScript)
+	scratch := filepath.Join(dir, "scratch")
+	if err := o.SetScratchDir(scratch); err != nil {
+		t.Fatal(err)
+	}
 	ctx := t.Context()
 	m := outlookMailbox("00STORE")
 
@@ -177,7 +185,7 @@ func TestTARGETEDRealCOMScriptAgainstMockObjectModel(t *testing.T) {
 		t.Fatalf("missing item = %v", err)
 	}
 	body, err := o.messageBody(ctx, m, "00F1", "00I000")
-	if err != nil || len(body.Attachments) != 1 || body.Attachments[0].Name != "a.txt" || body.Attachments[0].Size != 16 || !body.HasAttachments {
+	if err != nil || len(body.Attachments) != 2 || body.Attachments[0].Name != "a.txt" || body.Attachments[0].Size != 16 || !body.HasAttachments {
 		t.Fatalf("body attachments = %+v, %v", body.Attachments, err)
 	}
 	data, err := o.attachment(ctx, m, "00F1", "00I000", body.Attachments[0].ID, MaxAttachmentBytes)
@@ -186,6 +194,18 @@ func TestTARGETEDRealCOMScriptAgainstMockObjectModel(t *testing.T) {
 	}
 	if _, err := o.attachment(ctx, m, "00F1", "00I000", body.Attachments[0].ID, 4); !errors.As(err, &failure) || failure.Kind != FailureTooLarge {
 		t.Fatalf("oversized attachment = %v", err)
+	}
+	// Beyond the PropertyAccessor limit the script saves to the private
+	// per-request directory, reads and deletes; nothing is left behind.
+	data, err = o.attachment(ctx, m, "00F1", "00I000", body.Attachments[1].ID, MaxAttachmentBytes)
+	if err != nil || !bytes.Equal(data, large) {
+		t.Fatalf("large attachment = %d bytes, %v", len(data), err)
+	}
+	if _, err := o.attachment(ctx, m, "00F1", "00I000", body.Attachments[1].ID, 10000); !errors.As(err, &failure) || failure.Kind != FailureTooLarge {
+		t.Fatalf("large attachment over the limit = %v", err)
+	}
+	if left, _ := os.ReadDir(scratch); len(left) != 0 {
+		t.Fatalf("scratch directory not cleaned: %v", left)
 	}
 	t.Logf("%d PowerShell invocations via %s", calls, shell)
 }

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -70,6 +71,10 @@ func New(db *store.DB, mailSource mailsync.MailSource, auth *mailsync.DeviceAuth
 		return jobs.Enqueue(ctx, tx, "evidence", itemID+":"+fingerprint, evidence.Input{ItemID: itemID, Fingerprint: fingerprint}, 50)
 	})
 	app.Mail.SetRoundQueue(app.enqueueRound)
+	if com, ok := mailSource.(*mailsync.OutlookCOM); ok {
+		// Private scratch for large COM attachment reads, swept at startup.
+		_ = com.SetScratchDir(filepath.Join(db.Dir, "attachment-scratch"))
+	}
 	app.Evidence = evidence.New(db, app.Mail)
 	app.Decision = &decision.Service{DB: db, Runner: runner, Evidence: app.loadDecisionEvidence}
 	app.Cases = cases.New(db, cases.Dependencies{

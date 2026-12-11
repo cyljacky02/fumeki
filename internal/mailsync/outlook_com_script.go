@@ -306,8 +306,34 @@ try {
         Emit ([pscustomobject]@{ ok = $false; error_kind = 'too_large'; detail = 'attachment exceeds the size limit' })
         break
       }
-      # Read PR_ATTACH_DATA_BIN in memory; never SaveAsFile to disk.
-      $bytes = [byte[]]$att.PropertyAccessor.GetProperty('http://schemas.microsoft.com/mapi/proptag/0x37010102')
+      # Small attachments are read in memory (PR_ATTACH_DATA_BIN). The
+      # PropertyAccessor cannot read large binary properties, so larger ones
+      # are saved to the private per-request directory MailOps created under
+      # its data directory, size-checked, read and deleted at once. The mail
+      # item itself is never modified.
+      $bytes = $null
+      if ([int64]$att.Size -le 4000) {
+        try { $bytes = [byte[]]$att.PropertyAccessor.GetProperty('http://schemas.microsoft.com/mapi/proptag/0x37010102') } catch { $bytes = $null }
+      }
+      if ($null -eq $bytes) {
+        $dir = [string]$req.save_dir
+        if ($dir -eq '' -or -not [IO.Directory]::Exists($dir)) {
+          Emit ([pscustomobject]@{ ok = $false; error_kind = 'unavailable'; detail = 'attachment scratch directory unavailable' })
+          break
+        }
+        $path = [IO.Path]::Combine($dir, 'attachment.bin')
+        try {
+          $att.SaveAsFile($path)
+          $length = (New-Object System.IO.FileInfo($path)).Length
+          if ($length -gt [int64]$req.limit) {
+            Emit ([pscustomobject]@{ ok = $false; error_kind = 'too_large'; detail = 'attachment exceeds the size limit' })
+            break
+          }
+          $bytes = [IO.File]::ReadAllBytes($path)
+        } finally {
+          if ([IO.File]::Exists($path)) { [IO.File]::Delete($path) }
+        }
+      }
       if ($bytes.Length -gt [int64]$req.limit) {
         Emit ([pscustomobject]@{ ok = $false; error_kind = 'too_large'; detail = 'attachment exceeds the size limit' })
         break

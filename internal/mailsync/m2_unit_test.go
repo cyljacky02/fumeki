@@ -63,7 +63,11 @@ func TestTARGETEDBusinessDigestIgnoresMetadataOnlyChanges(t *testing.T) {
 	edited.Subject = "Order (edited)"
 	reply := base
 	reply.Headers = []Header{{Name: "In-Reply-To", Value: "<other@x>"}}
-	for _, changed := range []graphMessage{edited, reply} {
+	preview := base
+	preview.BodyPreview = "Edited body preview text"
+	sized := base
+	sized.MessageSize = 4096
+	for _, changed := range []graphMessage{edited, reply, preview, sized} {
 		if businessDigest(base, "s@x") == businessDigest(changed, "s@x") {
 			t.Fatalf("business change not detected: %+v", changed)
 		}

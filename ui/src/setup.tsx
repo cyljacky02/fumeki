@@ -4,12 +4,20 @@ import type { Doctor, Folder, Job, Round, Scope } from './api'
 import { DataIncompleteBanner } from './health'
 import { Card, Empty, Failure, Notice, PageHeading, Tag, dateTime, display, labelFor, useAction, useQuery } from './shared'
 
+function DoctorArray({ items }: { items: unknown[] }) {
+  if (!items.length) return <>—</>
+  if (items.every(item => item && typeof item === 'object' && !Array.isArray(item))) {
+    return <ul className="records">{items.map((item, index) => <li key={index}><DoctorFields data={item as Doctor} /></li>)}</ul>
+  }
+  return <>{items.map(display).join(', ')}</>
+}
+
 function DoctorFields({ data }: { data: Doctor }) {
   return <dl className="facts">{Object.entries(data).map(([key, value]) => <div key={key}>
     <dt>{labelFor(key.replace(/([a-z])([A-Z])/g, '$1 $2'))}</dt>
     <dd>{value && typeof value === 'object' && !Array.isArray(value)
       ? <DoctorFields data={value as Doctor} />
-      : Array.isArray(value) ? (value.length ? value.map(display).join(', ') : '—') : display(value)}</dd>
+      : Array.isArray(value) ? <DoctorArray items={value} /> : display(value)}</dd>
   </div>)}</dl>
 }
 

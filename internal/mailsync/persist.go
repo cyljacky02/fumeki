@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -19,9 +20,11 @@ type observation struct {
 	Rebound bool // a COM source ID was rebound after a move
 }
 
-// businessDigest covers only business-relevant metadata. Volatile state such
-// as read/unread flags and the raw change key never contributes, so a
-// metadata-only change keeps the same fingerprint and enqueues no new work.
+// businessDigest covers business-relevant metadata plus cheap content proxies
+// (Graph bodyPreview hash; Classic Outlook MessageSize — owner decision P04b
+// option 2). Volatile state such as read/unread flags and the raw change key
+// never contributes, so a metadata-only change keeps the same fingerprint and
+// enqueues no new work.
 func businessDigest(msg graphMessage, sender string) string {
 	var inReplyTo, references string
 	for _, h := range msg.Headers {
@@ -40,8 +43,17 @@ func businessDigest(msg graphMessage, sender string) string {
 	if msg.HasAttachments {
 		attachments = "1"
 	}
-	material, _ := json.Marshal([]string{"v2", msg.Subject, sender, strings.TrimSpace(msg.InternetMessageID),
-		timestamp(parseTime(msg.Sent)), timestamp(parseTime(msg.Received)), draft, attachments, inReplyTo, references})
+	var previewDigest string
+	if preview := strings.TrimSpace(msg.BodyPreview); preview != "" {
+		sum := sha256.Sum256([]byte(preview))
+		previewDigest = hex.EncodeToString(sum[:])
+	}
+	var sizeText string
+	if msg.MessageSize > 0 {
+		sizeText = strconv.FormatInt(msg.MessageSize, 10)
+	}
+	material, _ := json.Marshal([]string{"v3", msg.Subject, sender, strings.TrimSpace(msg.InternetMessageID),
+		timestamp(parseTime(msg.Sent)), timestamp(parseTime(msg.Received)), draft, attachments, inReplyTo, references, previewDigest, sizeText})
 	sum := sha256.Sum256(material)
 	return hex.EncodeToString(sum[:])
 }

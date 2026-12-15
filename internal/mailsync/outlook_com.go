@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/cyljacky02/fumeki/internal/store"
 )
 
 const outlookCOMTenant = "outlook-com"
@@ -19,9 +21,11 @@ type outlookExecFunc func(ctx context.Context, req outlookRequest) ([]byte, erro
 type OutlookCOM struct {
 	storeID string
 	exec    outlookExecFunc
-	// scratch is a private directory under the data directory for
-	// attachments too large for PropertyAccessor (ADR 0013 addendum).
-	scratch string
+	// scratchDB owns the private subdirectory under db.Dir for attachments too
+	// large for PropertyAccessor (ADR 0012 + ADR 0013 addendum).
+	scratchDB     *store.DB
+	scratchSubdir string
+	scratchErr    error
 }
 
 type OutlookStore struct {
@@ -89,6 +93,7 @@ type outlookRawMessage struct {
 	ReceivedAt        string `json:"received_at"`
 	IsDraft           bool   `json:"is_draft"`
 	HasAttachments    bool   `json:"has_attachments"`
+	Size              int64  `json:"size,omitempty"`
 	FolderID          string `json:"folder_id,omitempty"`
 	CreatedAt         string `json:"created_at,omitempty"`
 }
@@ -151,6 +156,7 @@ type outlookBodyResponse struct {
 	SentAt            string `json:"sent_at,omitempty"`
 	ReceivedAt        string `json:"received_at,omitempty"`
 	IsDraft           bool   `json:"is_draft,omitempty"`
+	Size              int64  `json:"size,omitempty"`
 }
 
 func NewOutlookCOM(storeID string) *OutlookCOM {
@@ -326,6 +332,7 @@ func (o *OutlookCOM) messageBody(ctx context.Context, expected Mailbox, folder, 
 		IsDraft:           resp.IsDraft,
 		Headers:           headers,
 		HasAttachments:    len(attachments) > 0,
+		MessageSize:       resp.Size,
 		Attachments:       attachments,
 	}
 	msg.From.Email.Address = resp.Sender

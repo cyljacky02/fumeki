@@ -190,8 +190,17 @@ type message struct {
 	ReceivedAt       string `json:"received_at"`
 	IsDraft          bool   `json:"is_draft"`
 	HasAttachments   bool   `json:"has_attachments"`
+	Size             int64  `json:"size,omitempty"`
 	FolderID         string `json:"folder_id,omitempty"`
 	CreatedAt        string `json:"created_at,omitempty"`
+}
+
+func itemSize(it *Item) int64 {
+	n := int64(len(it.Body))
+	for _, a := range it.Attachments {
+		n += int64(len(a.Data))
+	}
+	return n
 }
 
 func utc(t time.Time) string {
@@ -203,7 +212,7 @@ func utc(t time.Time) string {
 
 func toMessage(it *Item) message {
 	return message{ID: it.ID, ChangeKey: it.ChangeKey, Subject: it.Subject, Sender: it.Sender, MessageID: it.MessageID, InReplyTo: it.InReplyTo,
-		TransportHeaders: it.TransportHeaders, SentAt: utc(it.Sent), ReceivedAt: utc(it.Received), IsDraft: it.Draft, HasAttachments: len(it.Attachments) > 0, CreatedAt: utc(it.Created)}
+		TransportHeaders: it.TransportHeaders, SentAt: utc(it.Sent), ReceivedAt: utc(it.Received), IsDraft: it.Draft, HasAttachments: len(it.Attachments) > 0, Size: itemSize(it), CreatedAt: utc(it.Created)}
 }
 
 func fail(kind, detail string) ([]byte, error) {
@@ -317,7 +326,7 @@ func (f *FakeOutlook) Exec(_ context.Context, raw []byte) ([]byte, error) {
 			atts = append(atts, map[string]any{"index": i + 1, "name": a.Name, "content_type": a.ContentType, "size": len(a.Data), "is_inline": a.Inline})
 		}
 		return json.Marshal(map[string]any{"ok": true, "id": it.ID, "folder_id": it.Folder, "change_key": it.ChangeKey, "content_type": kind, "content": it.Body,
-			"in_reply_to": it.InReplyTo, "transport_headers": it.TransportHeaders, "attachments": atts,
+			"in_reply_to": it.InReplyTo, "transport_headers": it.TransportHeaders, "attachments": atts, "size": itemSize(it),
 			"subject": it.Subject, "sender": it.Sender, "internet_message_id": it.MessageID, "sent_at": utc(it.Sent), "received_at": utc(it.Received), "is_draft": it.Draft})
 	case "attachment":
 		f.Calls["attachment_bytes"]++

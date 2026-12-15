@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -72,8 +71,9 @@ func New(db *store.DB, mailSource mailsync.MailSource, auth *mailsync.DeviceAuth
 	})
 	app.Mail.SetRoundQueue(app.enqueueRound)
 	if com, ok := mailSource.(*mailsync.OutlookCOM); ok {
-		// Private scratch for large COM attachment reads, swept at startup.
-		_ = com.SetScratchDir(filepath.Join(db.Dir, "attachment-scratch"))
+		// Private scratch for large COM attachment reads, swept and hardened via store (ADR 0012).
+		// Any initialization error is retained on com so large reads fail closed and Doctor reports it.
+		com.InitScratch(db)
 	}
 	app.Evidence = evidence.New(db, app.Mail)
 	app.Decision = &decision.Service{DB: db, Runner: runner, Evidence: app.loadDecisionEvidence}
@@ -589,6 +589,9 @@ func (a *App) Doctor(ctx context.Context, actor access.Actor) (Diagnosis, error)
 	}
 	result.Sync = DoctorSync{SourceMode: health.Boundary.SourceMode, Schedule: health.Boundary.Settings, Folders: health.Sync.Folders,
 		OpenGaps: len(health.Sync.OpenGaps), Paused: health.Sync.Paused, Incomplete: health.Sync.Incomplete, Warnings: health.Sync.Warnings, Backlog: health.Backlog.Kinds}
+	if a.OutlookCOM != nil && a.OutlookCOM.ScratchError() != nil {
+		result.Sync.Warnings = append(result.Sync.Warnings, "attachment scratch directory unavailable: large Classic Outlook attachment downloads will fail closed")
+	}
 	result.Codex, err = a.Decision.Probe(ctx, actor)
 	return result, err
 }

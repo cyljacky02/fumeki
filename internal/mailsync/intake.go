@@ -907,7 +907,7 @@ func (s *Service) folderFailure(ctx context.Context, r *roundRun, folder string,
 				return err
 			}
 		}
-		return s.openGapTx(ctx, tx, r, folder, kind, time.Time{}, time.Time{}, reason, false)
+		return s.openGapTx(ctx, tx, r, folder, kind, r.WindowStart, r.WindowEnd, reason, false)
 	})
 }
 

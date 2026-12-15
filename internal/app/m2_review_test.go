@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/cyljacky02/fumeki/internal/access"
+	"github.com/cyljacky02/fumeki/internal/cases"
 	"github.com/cyljacky02/fumeki/internal/evidence"
 	"github.com/cyljacky02/fumeki/internal/mailsync"
 	"github.com/cyljacky02/fumeki/internal/mailsync/mailsynctest"
@@ -433,5 +434,216 @@ func TestTARGETEDTransientFolderExhaustionRecoversAutomatically(t *testing.T) {
 	}
 	if gaps := h.health().Sync.OpenGaps; len(gaps) != 0 {
 		t.Fatalf("gap not resolved after recovery: %+v", gaps)
+	}
+}
+
+// TARGETED (review 2026-12-15, stories 28-31/35): openGapTx preserves explicit
+// historical intervals instead of clamping them to the rolling window floor,
+// so historical reconcile failures never create inverted gaps (start > end)
+// and long-offline 410 rebaselines never overclaim SyncCoverage.
+func TestTARGETEDHistoricalGapIsNeverInvertedOrOverclaimed(t *testing.T) {
+	h, g := graphHarness(t)
+	t0 := h.clock.Now()
+	g.Add(graphMail("Recent", "inbox", t0.Add(-2*time.Hour)))
+	hist := graphMail("HistForbidden", "inbox", t0.Add(-25*24*time.Hour))
+	hist.Forbidden = true
+	g.Add(hist)
+	h.setScope(7, "inbox")
+	if _, err := h.runRound(h.tick().Poll.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Historical manual reconcile with an unresolved 403 item records the
+	// actual historical span [now-30d, now-20d] rather than an inverted gap.
+	hStart := t0.Add(-30 * 24 * time.Hour).Truncate(time.Second)
+	hEnd := t0.Add(-20 * 24 * time.Hour).Truncate(time.Second)
+	var rec mailsync.Round
+	h.api.call("POST", "/mail/reconcile", fmt.Sprintf(`{"start":%q,"end":%q}`, hStart.Format(time.RFC3339), hEnd.Format(time.RFC3339)), 202, &rec)
+	if _, err := h.runRound(rec.ID); err != nil {
+		t.Fatal(err)
+	}
+	var allGaps []mailsync.Gap
+	h.api.call("GET", "/mail/gaps", "", 200, &allGaps)
+	foundHist := false
+	for _, gap := range allGaps {
+		if gap.End != nil && gap.Start.After(*gap.End) {
+			t.Fatalf("inverted gap persisted: %+v", gap)
+		}
+		if gap.Kind == "reconcile_unresolved" && gap.Start.Equal(hStart) && gap.End != nil && gap.End.Equal(hEnd) {
+			foundHist = true
+		}
+	}
+	if !foundHist {
+		t.Fatalf("historical reconcile_unresolved gap missing or clamped: %+v", allGaps)
+	}
+
+	// 2. Folder failure during a historical reconcile attributes its gap to
+	// the historical window rather than the rolling window.
+	fStart := t0.Add(-45 * 24 * time.Hour).Truncate(time.Second)
+	fEnd := t0.Add(-40 * 24 * time.Hour).Truncate(time.Second)
+	g.Faults = []*mailsynctest.Fault{{Match: "/inbox/messages?", Status: 403, Times: 1}}
+	var failRec mailsync.Round
+	h.api.call("POST", "/mail/reconcile", fmt.Sprintf(`{"start":%q,"end":%q}`, fStart.Format(time.RFC3339), fEnd.Format(time.RFC3339)), 202, &failRec)
+	_, _ = h.runRound(failRec.ID)
+	h.api.call("GET", "/mail/gaps", "", 200, &allGaps)
+	foundFail := false
+	for _, gap := range allGaps {
+		if gap.Kind == "reconcile_unresolved" && gap.Start.Equal(fStart) && gap.End != nil && gap.End.Equal(fEnd) {
+			foundFail = true
+		}
+	}
+	if !foundFail {
+		t.Fatalf("failed historical reconcile gap did not preserve round window: %+v", allGaps)
+	}
+
+	// 3. Long offline (> scope.Days) + 410 rebaseline keeps the full gap from
+	// lastComplete so SyncCoverage never certifies the unobserved pre-floor span.
+	lastComplete := h.clock.Now()
+	h.clock.Advance(10 * 24 * time.Hour)
+	g.ExpireDeltaTokens()
+	poll := h.tick().Poll
+	if poll == nil {
+		t.Fatal("expected poll after 10-day offline sleep")
+	}
+	if _, err := h.runRound(poll.ID); err != nil {
+		t.Fatal(err)
+	}
+	checkStart := lastComplete.Add(time.Hour)
+	checkEnd := lastComplete.Add(48 * time.Hour)
+	var cov mailsync.Coverage
+	h.api.call("GET", fmt.Sprintf("/mail/coverage?start=%s&end=%s&known_at=%s",
+		checkStart.Format(time.RFC3339), checkEnd.Format(time.RFC3339), h.clock.Now().Format(time.RFC3339)), "", 200, &cov)
+	if cov.Status == mailsync.CoverageCovered {
+		t.Fatalf("SyncCoverage falsely certified unobserved offline span as covered: %+v", cov)
+	}
+}
+
+// TARGETED (review 2026-12-15, story 24): when a reply arrives first and a
+// Mail Case is created on it, a late-arriving original pulled via Backfill is
+// surfaced as a pending correlation candidate without overwriting confirmed links.
+func TestTARGETEDLateArrivingOriginalCorrelatesWithExistingReplyCase(t *testing.T) {
+	h, g := graphHarness(t)
+	now := h.clock.Now()
+	reply := graphMail("ReplyFirst", "inbox", now.Add(-2*time.Hour))
+	reply.InReplyTo = "<late-orig@example.invalid>"
+	g.Add(reply)
+	h.setScope(7, "inbox")
+	h.startWorkers()
+	h.waitRound(h.tick().Poll.ID, "complete")
+	replyDetail := h.evidenceReady("ReplyFirst")
+
+	var receipt cases.Receipt
+	h.api.call("POST", "/cases/commit", fmt.Sprintf(`{"kind":"create","idempotency_key":"case-from-reply","mail_id":%q,"fields":{"title":"Issue raised on reply"},"reason":"operator confirmed"}`, replyDetail.Item.ID), 200, &receipt)
+
+	// Earlier original arrives late via Backfill.
+	orig := graphMail("LateOrig", "inbox", now.Add(-6*time.Hour))
+	orig.MessageID = "<late-orig@example.invalid>"
+	orig.HiddenFromDelta = true
+	g.Add(orig)
+	var backfill mailsync.Round
+	h.api.call("POST", "/mail/backfill", fmt.Sprintf(`{"start":%q,"end":%q}`, now.Add(-24*time.Hour).Format(time.RFC3339), h.clock.Now().Format(time.RFC3339)), 202, &backfill)
+	h.waitRound(backfill.ID, "complete")
+	h.evidenceReady("LateOrig")
+
+	var current cases.Detail
+	h.api.call("GET", "/cases/"+receipt.CaseID, "", 200, &current)
+	suggested := false
+	for _, l := range current.Links {
+		if l.Mail.ID == h.itemID("LateOrig") && !l.Confirmed {
+			suggested = true
+		}
+	}
+	if !suggested {
+		t.Fatalf("late-arriving original not suggested on existing reply case: %+v", current.Links)
+	}
+}
+
+// TARGETED (P04b option 2, stories 19/20/23): body-only edits change the
+// business fingerprint via Graph bodyPreview and COM Size, creating a new
+// immutable Evidence revision under the same Logical Email, while read/unread
+// touches still enqueue no work.
+func TestTARGETEDBodyOnlyEditCreatesNewRevision(t *testing.T) {
+	t.Run("GraphBodyPreview", func(t *testing.T) {
+		h, g := graphHarness(t)
+		it := graphMail("BodyEdit", "inbox", h.clock.Now().Add(-time.Hour))
+		it.Body = "initial issue description"
+		g.Add(it)
+		h.setScope(7, "inbox")
+		h.startWorkers()
+		h.waitRound(h.tick().Poll.ID, "complete")
+		first := h.evidenceReady("BodyEdit")
+
+		// Read/unread touch: zero new revisions.
+		g.Touch("BodyEdit")
+		h.clock.Advance(5 * time.Minute)
+		h.waitRound(h.tick().Poll.ID, "complete")
+		if n := h.count(`SELECT count(*) FROM evidence_revisions WHERE item_id=?`, first.Item.ID); n != 1 {
+			t.Fatalf("read/unread touch created %d revisions, want 1", n)
+		}
+
+		// Body-only edit (same subject/sender/timestamps): new revision, same Logical Email.
+		it.Body = "updated issue description with root cause"
+		g.Touch("BodyEdit")
+		h.clock.Advance(5 * time.Minute)
+		h.waitRound(h.tick().Poll.ID, "complete")
+		var second evidence.Detail
+		awaitFor(t, 10*time.Second, func() bool {
+			h.api.call("GET", "/mail/"+first.Item.ID, "", 200, &second)
+			return second.Revision != nil && second.Revision.ID != first.Revision.ID
+		})
+		if second.LogicalEmailID != first.LogicalEmailID || !strings.Contains(second.Revision.BodyText, "root cause") {
+			t.Fatalf("body-only edit revision = %+v (orig logical %s)", second, first.LogicalEmailID)
+		}
+	})
+	t.Run("COMSize", func(t *testing.T) {
+		h, o := comHarness(t)
+		it := comMail("COMBodyEdit", comInbox, "COM body edit", h.clock.Now().Add(-time.Hour))
+		it.Body = "short body"
+		o.Add(it)
+		h.setScope(7, comInbox)
+		h.startWorkers()
+		h.waitRound(h.tick().Poll.ID, "complete")
+		first := h.evidenceReady("COMBodyEdit")
+
+		h.clock.Advance(5 * time.Minute)
+		o.Touch("COMBodyEdit")
+		h.waitRound(h.tick().Poll.ID, "complete")
+		if n := h.count(`SELECT count(*) FROM evidence_revisions WHERE item_id=?`, first.Item.ID); n != 1 {
+			t.Fatalf("COM read/unread touch created %d revisions, want 1", n)
+		}
+
+		h.clock.Advance(5 * time.Minute)
+		it.Body = "significantly expanded body text after edit"
+		o.Touch("COMBodyEdit")
+		h.waitRound(h.tick().Poll.ID, "complete")
+		var second evidence.Detail
+		awaitFor(t, 10*time.Second, func() bool {
+			h.api.call("GET", "/mail/"+first.Item.ID, "", 200, &second)
+			return second.Revision != nil && second.Revision.ID != first.Revision.ID
+		})
+		if second.LogicalEmailID != first.LogicalEmailID || !strings.Contains(second.Revision.BodyText, "significantly expanded") {
+			t.Fatalf("COM body-only edit revision = %+v", second)
+		}
+	})
+}
+
+// TARGETED (review 2026-12-15 UI polish): attachments over MaxAttachmentBytes
+// report fetch_status=too_large before any download attempt, and fresh Doctor
+// JSON omits zero updated_at instead of emitting 0001-01-01T00:00:00Z.
+func TestTARGETEDLargeAttachmentPreLabeledAndDoctorOmitsZeroTime(t *testing.T) {
+	h, g := graphHarness(t)
+	att := graphMail("BigAtt", "inbox", h.clock.Now().Add(-time.Hour))
+	att.Attachments = []mailsynctest.Attachment{{Name: "huge.bin", ContentType: "application/octet-stream", Data: make([]byte, 9<<20)}}
+	g.Add(att)
+	h.setScope(7, "inbox")
+	h.startWorkers()
+	h.waitRound(h.tick().Poll.ID, "complete")
+	detail := h.evidenceReady("BigAtt")
+	if len(detail.Revision.Attachments) != 1 || detail.Revision.Attachments[0].FetchStatus != "too_large" {
+		t.Fatalf("oversized attachment initial status = %+v, want too_large", detail.Revision.Attachments)
+	}
+	rec := h.api.call("GET", "/doctor", "", 200, nil)
+	if strings.Contains(rec.Body.String(), "0001-01-01") {
+		t.Fatalf("doctor JSON leaked Go zero time: %s", rec.Body.String())
 	}
 }

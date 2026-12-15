@@ -13,6 +13,8 @@ import (
 	"runtime"
 	"testing"
 	"time"
+
+	"github.com/cyljacky02/fumeki/internal/store"
 )
 
 type mockCOMItem struct {
@@ -119,12 +121,17 @@ func TestTARGETEDRealCOMScriptAgainstMockObjectModel(t *testing.T) {
 		}
 		return bytes.TrimSpace(out), nil
 	}
-	o := NewOutlookCOMWithExec("00STORE", runScript)
-	scratch := filepath.Join(dir, "scratch")
-	if err := o.SetScratchDir(scratch); err != nil {
+	ctx := t.Context()
+	db, err := store.Open(ctx, filepath.Join(dir, "data"))
+	if err != nil {
 		t.Fatal(err)
 	}
-	ctx := t.Context()
+	defer db.Close()
+	o := NewOutlookCOMWithExec("00STORE", runScript)
+	if err := o.InitScratch(db); err != nil {
+		t.Fatal(err)
+	}
+	scratch := filepath.Join(db.Dir, attachmentScratchSubdir)
 	m := outlookMailbox("00STORE")
 
 	if synced, mode, err := o.cacheState(ctx); err != nil || synced || mode != "disconnected" {

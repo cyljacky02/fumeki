@@ -16,7 +16,7 @@ type Settings struct {
 	ReconcileSeconds int       `json:"reconcile_seconds"`
 	OverlapSeconds   int       `json:"overlap_seconds"`
 	OfflineSeconds   int       `json:"offline_seconds"`
-	UpdatedAt        time.Time `json:"updated_at"`
+	UpdatedAt        time.Time `json:"updated_at,omitzero"`
 }
 
 var ErrInvalidSettings = errors.New("poll every 1 minute to 24 hours, reconcile every 1 hour to 7 days, overlap 1 minute to 24 hours, offline threshold 5 minutes to 7 days")

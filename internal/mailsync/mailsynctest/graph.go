@@ -178,9 +178,17 @@ func address(a string) map[string]any {
 	return map[string]any{"emailAddress": map[string]string{"address": a}}
 }
 
+func graphPreview(body string) string {
+	r := []rune(strings.TrimSpace(body))
+	if len(r) > 255 {
+		r = r[:255]
+	}
+	return string(r)
+}
+
 func (it *GraphItem) metadata() map[string]any {
 	m := map[string]any{"id": it.ID, "changeKey": it.ChangeKey, "subject": it.Subject, "from": address(it.Sender), "internetMessageId": it.MessageID,
-		"receivedDateTime": graphTime(it.Received), "sentDateTime": graphTime(it.Sent), "isDraft": it.Draft, "hasAttachments": len(it.Attachments) > 0, "parentFolderId": it.Folder}
+		"receivedDateTime": graphTime(it.Received), "sentDateTime": graphTime(it.Sent), "isDraft": it.Draft, "hasAttachments": len(it.Attachments) > 0, "bodyPreview": graphPreview(it.Body), "parentFolderId": it.Folder}
 	if it.InReplyTo != "" {
 		m["internetMessageHeaders"] = []map[string]string{{"name": "In-Reply-To", "value": it.InReplyTo}}
 	}

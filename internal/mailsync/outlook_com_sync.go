@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/cyljacky02/fumeki/internal/store"
 )
 
 // FailureTooLarge reports an attachment above the on-demand size limit.
@@ -157,6 +159,7 @@ func comMessage(m outlookRawMessage) (graphMessage, error) {
 		Received:          m.ReceivedAt,
 		IsDraft:           m.IsDraft,
 		HasAttachments:    m.HasAttachments,
+		MessageSize:       m.Size,
 		Headers:           headers,
 		Created:           m.CreatedAt,
 	}
@@ -255,9 +258,12 @@ func (o *OutlookCOM) attachment(ctx context.Context, expected Mailbox, folder, i
 		return nil, &Failure{Kind: FailureInvalid}
 	}
 	req := outlookRequest{Op: "attachment", FolderID: folder, ItemID: itemID, AttachmentIndex: index, Limit: limit}
-	if o.scratch != "" {
-		// One private directory per request, removed after the read.
-		dir, err := os.MkdirTemp(o.scratch, "read-")
+	if o.scratchErr != nil {
+		return nil, &Failure{Kind: FailureUnavailable, Detail: "attachment scratch directory unavailable"}
+	}
+	if o.scratchDB != nil && o.scratchSubdir != "" {
+		// One store-hardened private directory per request, removed after the read (ADR 0012).
+		dir, err := o.scratchDB.NewPrivateTempDir(o.scratchSubdir, "read-")
 		if err != nil {
 			return nil, &Failure{Kind: FailureUnavailable, Detail: "attachment scratch directory unavailable"}
 		}
@@ -285,14 +291,28 @@ func (o *OutlookCOM) attachment(ctx context.Context, expected Mailbox, folder, i
 	return data, nil
 }
 
-// SetScratchDir sets the private directory used for large attachment reads
-// and sweeps anything a crashed read left behind (call at startup).
-func (o *OutlookCOM) SetScratchDir(dir string) error {
-	o.scratch = dir
-	if err := os.RemoveAll(dir); err != nil {
+const attachmentScratchSubdir = "attachment-scratch"
+
+// InitScratch sweeps and hardens the private attachment scratch subdirectory
+// inside db.Dir via store (ADR 0012). Any error is retained so large reads
+// fail closed and Doctor can surface it.
+func (o *OutlookCOM) InitScratch(db *store.DB) error {
+	o.scratchDB = db
+	o.scratchSubdir = attachmentScratchSubdir
+	if _, err := db.ResetPrivateSubdir(attachmentScratchSubdir); err != nil {
+		o.scratchErr = err
 		return err
 	}
-	return os.MkdirAll(dir, 0o700)
+	o.scratchErr = nil
+	return nil
+}
+
+// ScratchError reports any failure while preparing the attachment scratch directory.
+func (o *OutlookCOM) ScratchError() error {
+	if o == nil {
+		return nil
+	}
+	return o.scratchErr
 }
 
 // Outlook Namespace.ExchangeConnectionMode values that mean the local cache

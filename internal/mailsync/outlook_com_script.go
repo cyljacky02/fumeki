@@ -70,6 +70,10 @@ function SafeInt([scriptblock]$f) {
   try { return [int](& $f) } catch { return -1 }
 }
 
+function SafeInt64([scriptblock]$f) {
+  try { return [int64](& $f) } catch { return [int64]0 }
+}
+
 function SafeBool([scriptblock]$f) {
   try { return [bool](& $f) } catch { return $false }
 }
@@ -118,6 +122,7 @@ function MessageJson($m, [string]$recStr, [string]$sentStr) {
     received_at         = $recStr
     is_draft            = SafeIsDraft $m
     has_attachments     = HasAttachments $m
+    size                = SafeInt64 { $m.Size }
     created_at          = SafeUtc $m.CreationTime
   }
 }
@@ -396,6 +401,7 @@ try {
         sent_at             = SafeUtc $item.SentOn
         received_at         = SafeUtc $item.ReceivedTime
         is_draft            = SafeIsDraft $item
+        size                = SafeInt64 { $item.Size }
       })
     }
     default {

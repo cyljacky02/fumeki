@@ -97,3 +97,15 @@ Source: owner live verification and approval on 2026-12-11, following `research/
   - IT approves a delegated `Mail.Read` Entra public client app (making Graph usable on Windows too); or
   - Classic Outlook is retired/disabled in favour of New Outlook for Windows (which does not support OOM/COM); or
   - organisational policy restricts desktop COM automation.
+
+## 2026-12-15 — M2 P04b body-only edit detection (owner: "as recommended" — option 2)
+
+Source: M2 acceptance review on PR #23 (`docs/m2-evidence.md`, P04b).
+
+- **Decision:** Adopt option 2 (cheap content-change proxies) in the `Mailbox Item` business fingerprint:
+  - **Microsoft Graph:** include the SHA-256 hash of `bodyPreview` (never storing raw `bodyPreview` text in SQLite).
+  - **Classic Outlook COM:** include `MailItem.Size` (`size`).
+  - Both exclude volatile read/unread flags and raw `changeKey`, preserving Story 19 (no redundant Evidence/analysis on read/unread) while detecting body/attachment edits (Stories 20/23) without daily bulk body re-downloads.
+- **Residual limit:** An edit strictly after the 255-character `bodyPreview` window on Graph, or a same-byte-length edit on Classic Outlook COM, can still go undetected; accepted as an explicit trade-off against bulk body downloads.
+- **Scope:** M2+ `internal/mailsync` business fingerprinting.
+- **Reopen if:** Live operation observes missed body edits that matter to cases, or spurious re-fetches from `bodyPreview`/`Size` noise.

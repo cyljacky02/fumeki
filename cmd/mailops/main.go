@@ -341,11 +341,11 @@ func refuseSourceSwitch(ctx context.Context, db *store.DB, current, selected str
 	if strings.EqualFold(current, selected) {
 		return nil
 	}
-	var scopes int
-	if err := db.Read.QueryRowContext(ctx, `SELECT count(*) FROM mail_scope_versions`).Scan(&scopes); err != nil {
+	hasScope, err := mailsync.HasScope(ctx, db)
+	if err != nil {
 		return err
 	}
-	if scopes > 0 {
+	if hasScope {
 		return mailsync.ErrSourceChanged
 	}
 	return nil

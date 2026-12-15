@@ -272,10 +272,9 @@ type Body struct {
 
 // FetchBody reads the item's current body for the business fingerprint
 // observed at intake (stale fingerprints are rejected). The fingerprint
-// covers business metadata, not the body: a body-only edit with unchanged
-// metadata is not distinguished, because Graph change keys and COM
-// modification times also move on read/unread. Evidence owns body
-// sanitization and persistence.
+// covers business metadata plus cheap content proxies (Graph bodyPreview hash
+// and Classic Outlook item Size, P04b option 2), while ignoring read/unread
+// change keys. Evidence owns body sanitization and persistence.
 func (s *Service) FetchBody(ctx context.Context, actor access.Actor, id, fingerprint string, action access.Action) (Body, error) {
 	if action != "work" && action != "read" {
 		return Body{}, access.ErrDenied

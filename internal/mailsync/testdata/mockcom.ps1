@@ -77,9 +77,11 @@ foreach ($it in $mock.items) {
     'http://schemas.microsoft.com/mapi/proptag/0x0E070003' = $(if ($it.draft) { 8 } else { 1 })
   }
   $atts = [MockAttachments]::new()
+  [int64]$totalSize = ([string]$it.body).Length
   foreach ($a in @($it.attachments)) {
     if ($null -eq $a) { continue }
     $bytes = [Convert]::FromBase64String([string]$a.data)
+    $totalSize += $bytes.Length
     $ap = @{
       'http://schemas.microsoft.com/mapi/proptag/0x370E001F' = [string]$a.content_type
       'http://schemas.microsoft.com/mapi/proptag/0x37010102' = $bytes
@@ -106,6 +108,7 @@ foreach ($it in $mock.items) {
     BodyFormat           = 2
     HTMLBody             = [string]$it.body
     Body                 = [string]$it.body
+    Size                 = $totalSize
     Parent               = $folders[[string]$it.folder]
     Attachments          = $atts
     PropertyAccessor     = [MockAccessor]::new($props)

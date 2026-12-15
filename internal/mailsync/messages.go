@@ -9,7 +9,7 @@ import (
 
 const foldersPath = "/v1.0/me/mailFolders"
 
-const metadataFields = "id,changeKey,subject,from,sender,internetMessageId,internetMessageHeaders,webLink,sentDateTime,receivedDateTime,isDraft,hasAttachments"
+const metadataFields = "id,changeKey,subject,from,sender,internetMessageId,internetMessageHeaders,webLink,sentDateTime,receivedDateTime,isDraft,hasAttachments,bodyPreview"
 
 type graphMessage struct {
 	ID                string       `json:"id"`
@@ -24,6 +24,10 @@ type graphMessage struct {
 	Received          string       `json:"receivedDateTime"`
 	IsDraft           bool         `json:"isDraft"`
 	HasAttachments    bool         `json:"hasAttachments"`
+	BodyPreview       string       `json:"bodyPreview"`
+	// MessageSize is Classic Outlook's MailItem.Size proxy for body/attachment
+	// edits when metadata is otherwise unchanged (P04b option 2).
+	MessageSize int64 `json:"-"`
 	// Created is the source creation time (Classic Outlook CreationTime):
 	// preserved by a move, new for a copy (move-detection evidence).
 	Created string `json:"-"`

@@ -10,7 +10,7 @@ Status as of 2026-12-11, branch `cyljacky02/m2-reliable-mail-per-folder-delta-ch
 | Scenario | Mode | Status | Evidence |
 |---|---|---|---|
 | A02 Sync Baseline, recurring delta / watermark poll, Backfill, ID-set reconciliation | TARGETED | PASS (local macOS, `go test -race ./...`) | `TestTARGETEDCOMRecurringSyncMoveAndReconcile`, `TestTARGETEDCOMBackfillAgeingCacheAndUnavailability`, `TestTARGETEDGraphDeltaAtomicityMoveAndReconcile` |
-| A03 replay, dedup, atomic checkpoints, edge cases | TARGETED | PASS (local), **except story 23 for body-only edits** (P04b owner decision) | see the A03 table |
+| A03 replay, dedup, atomic checkpoints, edge cases | TARGETED | PASS (local) | see the A03 table (P04b resolved via option 2: Graph `bodyPreview` hash & COM `Size`) |
 | A05 failures, backoff, rebaseline, independent processing | TARGETED | PASS (local) | see A05 table |
 | Cross-platform CI (Windows, Linux `-race`, macOS `-race`, container smoke, UI) | TARGETED | PASS | PR #23 run [48822337975](https://github.com/cyljacky02/fumeki/actions/runs/48822337975) at `5a8df32` (all P01–P09 and final-review fixes): all 5 jobs passed. On the Windows runner the real COM script test runs under `powershell.exe` 5.1. |
 | A02/A03/A05 on real mailbox mail | LIVE (Local Classic Outlook) | **PENDING**: operator Windows host | spike and checklist below |
@@ -93,7 +93,7 @@ Before the run, start `mailops serve` with `-source outlook-com` on a new build.
 | P01 SyncCoverage overclaim | Confirmed | A reconciliation resolves a gap only for the span it observed. An unobserved head is carried forward as a new append-only gap. The Health API and UI separate open gaps from historical ones (historical = entirely before the rolling window and outside Backfill ranges). | `TestTARGETEDPartialGapCoverageIsNotCertified` |
 | P02 stale concurrent commits | Confirmed | Commit-time version check on removals; observation-time guard on upserts and membership resurrection; rebind re-checked at commit. | `TestTARGETEDReconcileDoesNotCommitStaleObservations` (barriers) |
 | P03 false-success retry | Confirmed | `POST /jobs/{id}/retry` reopens a blocked mail round atomically, refusing superseded scopes and concurrent polls. A blocked round is never reported as success. Retries are audited. | `TestTARGETEDFolderRetriesExhaustedThenOperatorRetry`, `TestTARGETEDAbandonedRoundIsReplacedNotStalled`, `TestTARGETEDOperatorRetryRefusesUnsafeReopen` |
-| P04 evidence provenance | (a) Confirmed and fixed; (b) **owner decision** | (a) The body read is verified against the observation's business digest. (b) Body-only edits: see below. | `TestTARGETEDEvidenceNeverCommitsAgainstStaleObservation` |
+| P04 evidence provenance | (a) Confirmed and fixed; (b) Resolved (owner decision 2026-12-15, option 2) | (a) The body read is verified against the observation's business digest. (b) Added cheap body-change proxies to `businessDigest` (Graph `bodyPreview` SHA-256 hash, never storing raw preview; COM `MailItem.Size`), preserving read/unread stability. | `TestTARGETEDEvidenceNeverCommitsAgainstStaleObservation`, `TestTARGETEDBodyOnlyEditCreatesNewRevision` |
 | P05 folder event time | Confirmed | Immutable per-scope, per-folder event field (sent for the source's Sent Items, received otherwise), used everywhere. | `TestTARGETEDFolderSpecificObservationBoundary`, real-script test |
 | P06 COM conflation | Confirmed | A rebind requires the old EntryID to be absent plus a matching `CreationTime`. **Unverified assumption:** Microsoft documents only that "a message store sets this property for each message that it creates", and Exchange implements a move as copy plus delete, so a move may also reset `CreationTime`. If it does, the rule fails safe: the moved item becomes a distinct Mailbox Item (never conflated), and the story 25 fallback applies. The original's mail detail reports `observed_as` (the copy in the same Logical Email), and case-proposal admissibility resolves through it. The admissibility mapping is reviewed but not tested end to end, which needs a Codex proposal. LIVE spike item 1 decides the assumption. | `TestTARGETEDCOMCopyIsNotConflatedWithMovedOriginal`, `TestTARGETEDCOMMoveWithoutProofResolvesCaseLinkThroughLogicalEmail`, existing move test |
 | P07 folder stall | Confirmed | Per-folder retry state with capped, jittered backoff that resets after a successful page and does not spend the job's retry budget (`jobs.Defer`). The round waits only when all unfinished folders are backing off. Transient exhaustion marks the folder `degraded` (still polled), not `blocked`. Only permanent faults block a folder. | `TestTARGETEDFolderLocalRetryDoesNotStallHealthyFolder`, `TestTARGETEDTransientFolderExhaustionRecoversAutomatically` |
@@ -114,16 +114,22 @@ Before the run, start `mailops serve` with `-source outlook-com` on a new build.
   - a store without Sent Items could not be scoped;
   - historical gaps ignored Backfill ranges and were hidden from the UI.
 
+### Acceptance review follow-up (2026-12-15, two-axis code review + Orca browser validation)
+
+- **Spec bugs fixed:**
+  - `openGapTx` no longer clamps explicit historical `start` timestamps to `now - scope.Days` (preventing inverted `start > end` historical reconciliation gaps and preventing long-offline `410` / cache-unsynced gaps from overclaiming `SyncCoverage`), and `folderFailure` now attributes failed rounds to `[r.WindowStart, r.WindowEnd]` (`TestTARGETEDHistoricalGapIsNeverInvertedOrOverclaimed`).
+  - `replyCandidates` now correlates in both directions so a late-arriving original email pulled via Backfill surfaces as a pending correlation candidate on an existing Mail Case created from its reply (`TestTARGETEDLateArrivingOriginalCorrelatesWithExistingReplyCase`).
+  - P04b resolved per owner decision (option 2): Graph `bodyPreview` hash and COM `MailItem.Size` trigger new immutable Evidence revisions on body-only edits without retriggering on read/unread (`TestTARGETEDBodyOnlyEditCreatesNewRevision`).
+- **Standards (ADR) fixes:**
+  - `cmd/mailops` delegates scope presence check to `mailsync.HasScope` (ADR 0006 & ADR 0008).
+  - Classic Outlook COM `attachment-scratch` directory creation/reset and per-request temp subdirectories now delegate to `store.DB.ResetPrivateSubdir` / `NewPrivateTempDir` (ADR 0012, OS-enforced `0700` / Windows NTFS DACLs), retaining any init error fail-closed and reporting it in `Doctor`.
+- **Browser UI polish:**
+  - `Setup & Doctor` renders object arrays (`sync.folders`, `sync.backlog`) cleanly instead of raw JSON blobs, and `Settings.UpdatedAt` omits zero time (`omitzero`) in JSON (`TestTARGETEDLargeAttachmentPreLabeledAndDoctorOmitsZeroTime`).
+  - Attachments exceeding `MaxAttachmentBytes` are pre-labeled `too_large` before download while keeping the server-side `413` + sensitive-read audit check (`TestTARGETEDLargeAttachmentPreLabeledAndDoctorOmitsZeroTime`).
+
 ## Decisions and known limits (this branch)
 
-- **Body-only edits (P04b, OWNER DECISION REQUIRED).** The spec requires the fingerprint to include the "body/attachment content version when fetched". Today a body-only edit with unchanged metadata never triggers a fetch, so story 23 is **not met** for that case. This is a gap against the spec as written, not only an open trade-off.
-  - The business fingerprint covers metadata and headers, not body bytes. Neither source exposes a cheap body version: Graph change keys and COM modification times also move on read/unread.
-  - Story 23 (a new revision for genuine content changes) and story 22 (no work for read/unread) cannot both be met exactly without downloading bodies.
-  - Options:
-    1. Accept: body-only edits with unchanged metadata are missed. Received mail is rarely edited.
-    2. Cheap proxies: Graph `bodyPreview` hash and COM `Size`. This catches most edits but can cause some spurious re-fetches.
-    3. Periodic re-download of in-window bodies during reconciliation, comparing normalized-text digests. This is exact but downloads every body daily.
-  - Recommended: option 2.
+- **Body-only edits (P04b, resolved 2026-12-15 — option 2).** `businessDigest` includes a SHA-256 hash of Graph `bodyPreview` (raw preview is never stored) and Classic Outlook `MailItem.Size`. Edits strictly beyond the 255-character Graph preview or same-byte-length COM edits remain a documented residual trade-off against bulk daily body re-downloads. See `docs/agents/decisions.md`.
 - **Graph Sent Items boundary.** Graph delta filters only on `receivedDateTime`. A Sent Items item is stored no earlier than it was sent (received ≥ sent), so the delta baseline is a superset, and the boundary is decided on sent time when the item is persisted. Bodies outside the boundary are never fetched.
 - **Items with no event time in their folder** (for example a draft with no received time in Inbox) are not captured, because they cannot be shown to be inside the boundary.
 - **Abandoned rounds.** A round whose job reaches `needs_attention` is settled as `blocked`, and the scheduler starts a replacement. The operator retry reopens a blocked round only when it is safe.

@@ -232,6 +232,16 @@ func (s *Service) CheckMailbox(ctx context.Context, actor access.Actor) error {
 	return verifyBinding(ctx, s.db.Read, m)
 }
 
+// HasScope reports whether this data directory already holds a saved
+// observation scope (and therefore a bound mailbox/source identity).
+func HasScope(ctx context.Context, db *store.DB) (bool, error) {
+	var scopes int
+	if err := db.Read.QueryRowContext(ctx, `SELECT count(*) FROM mail_scope_versions`).Scan(&scopes); err != nil {
+		return false, err
+	}
+	return scopes > 0, nil
+}
+
 func verifyBinding(ctx context.Context, q rowQuerier, m Mailbox) error {
 	var bound Mailbox
 	err := q.QueryRowContext(ctx, `SELECT tenant_id,mailbox_id FROM mail_scope_versions ORDER BY seq LIMIT 1`).Scan(&bound.TenantID, &bound.ID)

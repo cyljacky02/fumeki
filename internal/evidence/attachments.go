@@ -55,6 +55,9 @@ func scanAttachment(row interface{ Scan(...any) error }) (Attachment, error) {
 	if err := row.Scan(&a.ID, &a.Name, &a.ContentType, &a.SizeBytes, &a.IsInline, &a.FetchStatus, &fetched); err != nil {
 		return Attachment{}, err
 	}
+	if a.FetchStatus == "unfetched" && a.SizeBytes > mailsync.MaxAttachmentBytes {
+		a.FetchStatus = "too_large"
+	}
 	if t, err := time.Parse(time.RFC3339Nano, fetched); err == nil {
 		a.FetchedAt = &t
 	}

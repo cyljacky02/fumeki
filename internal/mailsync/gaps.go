@@ -73,22 +73,27 @@ func (s *Service) Gaps(ctx context.Context, actor access.Actor) ([]Gap, error) {
 	return s.gaps(ctx, ``)
 }
 
-// openGapTx records a Sync Gap unless the same kind is already open for the
-// folder. A zero start defaults to the rolling window start; every start is
-// clamped to the window because nothing earlier is observed anyway.
+// openGapTx records a Sync Gap unless an overlapping gap of the same kind is
+// already open for the folder. A zero start defaults to the rolling window
+// start; an explicit start (for example a historical reconciliation range,
+// long-offline 410 rebaseline, or cache disconnect) is preserved so historical
+// gaps are never inverted or silently dropped from SyncCoverage.
 func (s *Service) openGapTx(ctx context.Context, tx *sql.Tx, r *roundRun, folder, kind string, start, end time.Time, detail string, openEnded bool) error {
 	scope, err := latestScope(ctx, tx)
 	if err != nil {
 		return err
 	}
 	now := s.Now()
-	if floor := now.AddDate(0, 0, -scope.Days); start.IsZero() || start.Before(floor) {
-		start = floor
+	if start.IsZero() {
+		start = now.AddDate(0, 0, -scope.Days)
 	}
 	if openEnded {
 		end = time.Time{}
 	} else if end.IsZero() {
 		end = now
+	}
+	if !end.IsZero() && start.After(end) {
+		return nil
 	}
 	// Deduplicate only against an open gap of the same kind whose interval
 	// overlaps this one; a historical remainder never hides a new gap.

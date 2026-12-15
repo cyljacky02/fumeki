@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -45,7 +46,7 @@ func (g *graphFixture) RoundTrip(r *http.Request) (*http.Response, error) {
 	var value any
 	if len(parts) == 7 && parts[6] == "delta" {
 		g.pageCalls++
-		if strings.Contains(selected, "body") || !strings.Contains(r.URL.Query().Get("$filter"), "receivedDateTime") {
+		if slices.Contains(strings.Split(selected, ","), "body") || !strings.Contains(r.URL.Query().Get("$filter"), "receivedDateTime") {
 			g.t.Fatal("intake is not a bounded metadata read")
 		}
 		items := []any{g.metadata("CaseA", "<origin@targeted.invalid>")}

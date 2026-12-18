@@ -29,12 +29,15 @@ func TestScopedMailCaseRestart(t *testing.T) {
 		if req.Header.Get("Prefer") != `IdType="ImmutableId"` || req.Method != http.MethodGet || req.URL.Host != "graph.microsoft.com" {
 			t.Errorf("unexpected Graph egress %s to %s", req.Method, req.URL.Host)
 		}
+		if req.URL.Path == "/v1.0/me/mailFolders/sentitems" { // Sent Items policy lookup (Q70)
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"id":"sentitems"}`))}, nil
+		}
 		var raw string
 		switch req.URL.Path {
-		case "/v1.0/me/mailFolders/inbox/messages":
-			raw = fmt.Sprintf(`{"value":[{"id":"Parent","changeKey":"p1","subject":"Settle order","from":{"emailAddress":{"address":"requester@example.invalid"}},"internetMessageId":"<parent@example.invalid>","receivedDateTime":%q,"sentDateTime":%q},{"id":"Reply","changeKey":"r1","subject":"Order update","internetMessageHeaders":[{"name":"In-Reply-To","value":"<parent@example.invalid>"}],"from":{"emailAddress":{"address":"responder@example.invalid"}},"internetMessageId":"<reply@example.invalid>","receivedDateTime":%q,"sentDateTime":%q}]}`, itemTime, itemTime, itemTime, itemTime)
+		case "/v1.0/me/mailFolders/inbox/messages/delta", "/v1.0/me/mailFolders/inbox/messages": // delta, or the reconciliation listing
+			raw = fmt.Sprintf(`{"value":[{"id":"Parent","changeKey":"p1","subject":"Settle order","from":{"emailAddress":{"address":"requester@example.invalid"}},"internetMessageId":"<parent@example.invalid>","receivedDateTime":%q,"sentDateTime":%q},{"id":"Reply","changeKey":"r1","subject":"Order update","internetMessageHeaders":[{"name":"In-Reply-To","value":"<parent@example.invalid>"}],"from":{"emailAddress":{"address":"responder@example.invalid"}},"internetMessageId":"<reply@example.invalid>","receivedDateTime":%q,"sentDateTime":%q}],"@odata.deltaLink":"https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=t1"}`, itemTime, itemTime, itemTime, itemTime)
 		case "/v1.0/me/mailFolders/inbox/messages/Parent":
-			raw = `{"id":"Parent","changeKey":"p1","body":{"contentType":"html","content":"<p>Please settle order</p><img src='https://tracker.invalid/pixel' />"}}`
+			raw = fmt.Sprintf(`{"id":"Parent","changeKey":"p1","subject":"Settle order","from":{"emailAddress":{"address":"requester@example.invalid"}},"internetMessageId":"<parent@example.invalid>","receivedDateTime":%q,"sentDateTime":%q,"body":{"contentType":"html","content":"<p>Please settle order</p><img src='https://tracker.invalid/pixel' />"}}`, itemTime, itemTime)
 		case "/v1.0/me/mailFolders/inbox/messages/Reply":
 			return &http.Response{StatusCode: 403, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{}`))}, nil
 		default:

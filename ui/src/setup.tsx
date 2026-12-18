@@ -1,14 +1,23 @@
 import { useState } from 'react'
 import { APIError, list, request } from './api'
 import type { Doctor, Folder, Job, Round, Scope } from './api'
+import { DataIncompleteBanner } from './health'
 import { Card, Empty, Failure, Notice, PageHeading, Tag, dateTime, display, labelFor, useAction, useQuery } from './shared'
+
+function DoctorArray({ items }: { items: unknown[] }) {
+  if (!items.length) return <>—</>
+  if (items.every(item => item && typeof item === 'object' && !Array.isArray(item))) {
+    return <ul className="records">{items.map((item, index) => <li key={index}><DoctorFields data={item as Doctor} /></li>)}</ul>
+  }
+  return <>{items.map(display).join(', ')}</>
+}
 
 function DoctorFields({ data }: { data: Doctor }) {
   return <dl className="facts">{Object.entries(data).map(([key, value]) => <div key={key}>
     <dt>{labelFor(key.replace(/([a-z])([A-Z])/g, '$1 $2'))}</dt>
     <dd>{value && typeof value === 'object' && !Array.isArray(value)
       ? <DoctorFields data={value as Doctor} />
-      : Array.isArray(value) ? (value.length ? value.map(display).join(', ') : '—') : display(value)}</dd>
+      : Array.isArray(value) ? <DoctorArray items={value} /> : display(value)}</dd>
   </div>)}</dl>
 }
 
@@ -52,6 +61,7 @@ export function Setup({ csrf }: { csrf: string }) {
   const active = displayedRounds.some(round => round.scope_id === scope?.id && ['queued', 'running', 'retry_wait'].includes(round.state))
   return <>
     <PageHeading eyebrow="Local workspace" title="Setup & Doctor" description="Connect your Outlook mailbox, define what MailOps can observe, and check the runtime before analysis." />
+    <DataIncompleteBanner />
     <div className="grid setup-grid">
       <Card title="Outlook connection">
         <p>Stop the server, then run <code>mailops setup -tenant &lt;tenant-id&gt; -client-id &lt;app-id&gt;</code> for delegated read-only Graph sign-in, or <code>mailops setup -source outlook-com</code> on Windows with Classic Outlook desktop open. Start MailOps again and refresh the connection.</p>
@@ -84,7 +94,7 @@ export function Setup({ csrf }: { csrf: string }) {
             {round.window_start && <p className="small">{dateTime(round.window_start)} – {dateTime(round.window_end)}</p>}
             {round.reason && <p>{round.reason}</p>}
             {round.retry_at && <p className="small">Retry after {dateTime(round.retry_at)}</p>}
-          </li>)}</ul><p><a href="#/mail">Open Mail Inbox</a></p>
+          </li>)}</ul><p><a href="#/mail">Open Mail Inbox</a> · <a href="#/health">Open System Health</a></p>
         </>}
       </Card>
     </div>

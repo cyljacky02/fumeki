@@ -201,6 +201,30 @@ func (a *DeviceAuth) TokenForMailbox(ctx context.Context, expected Mailbox) (str
 	return set.Access, nil
 }
 
+// RefreshRejected handles Graph rejecting an unexpired access token (HTTP
+// 401): it performs one refresh-token grant, unless another caller already
+// replaced the rejected token, and returns the current token. A failed
+// grant returns the token endpoint's redacted failure (reauth_required for
+// invalid_grant).
+func (a *DeviceAuth) RefreshRejected(ctx context.Context, expected Mailbox, rejected string) (string, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	set, err := a.token(ctx)
+	if err != nil {
+		return "", err
+	}
+	if set.Access == rejected {
+		a.cached.Expiry = time.Time{} // force the refresh-token grant
+		if set, err = a.token(ctx); err != nil {
+			return "", err
+		}
+	}
+	if expected != (Mailbox{}) && set.Mailbox != expected {
+		return "", &Failure{Kind: FailureDenied}
+	}
+	return set.Access, nil
+}
+
 func (a *DeviceAuth) token(ctx context.Context) (*credentials, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err

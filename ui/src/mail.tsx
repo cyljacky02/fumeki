@@ -1,7 +1,8 @@
 import { useState } from 'react'
-import { list, mailPath, request } from './api'
-import type { Evidence, MailCase, MailItem, Proposal } from './api'
+import { downloadAttachment, list, mailPath, request } from './api'
+import type { Attachment, Evidence, MailCase, MailItem, Proposal } from './api'
 import { CaseForm, useRegistry } from './case-form'
+import { DataIncompleteBanner, useFolderNames } from './health'
 import { Card, Empty, Failure, Notice, OutlookLink, PageHeading, Tag, dateTime, labelFor, useAction, useCommit, useQuery } from './shared'
 
 export function MailInbox() {
@@ -12,6 +13,7 @@ export function MailInbox() {
   const included = items.filter(item => (filter === 'all' || item.candidate === (filter === 'candidate')) && `${item.subject} ${item.sender}`.toLowerCase().includes(search.trim().toLowerCase()))
   return <>
     <PageHeading eyebrow="Observed mail" title="Mail Inbox" description="Review candidate mail and the reasons other mail was excluded." />
+    <DataIncompleteBanner />
     <Card title="Mailbox Items" action={<button className="secondary" type="button" onClick={mail.reload}>Refresh</button>}>
       <div className="toolbar">
         <label>Search <input type="search" placeholder="Subject or sender" value={search} onChange={event => setSearch(event.currentTarget.value)} /></label>
@@ -35,8 +37,54 @@ export function MailInbox() {
   </>
 }
 
-export function MailEvidence({ data }: { data: Evidence }) {
+const identityNotes: Record<string, string> = {
+  observed: 'Matched to a single Logical Email.',
+  pending_identity: 'Identity not yet confirmed. This copy is kept separate for human review and is not merged automatically.',
+  collision_review: 'Same message ID but different content. This copy is kept separate for human review and is not merged automatically.',
+  unresolved: 'No reliable identity evidence; this copy is not merged with any other.',
+}
+
+function formatSize(bytes: number) {
+  if (!Number.isFinite(bytes) || bytes < 0) return '—'
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+}
+
+function Attachments({ itemID, attachments, csrf, onDownloaded }: { itemID: string; attachments: Attachment[]; csrf?: string; onDownloaded?: () => void }) {
+  const download = useAction()
+  const [current, setCurrent] = useState<string>()
+  return <section className="attachments">
+    <h3 className="subheading">Attachments</h3>
+    <p className="small">Attachments are downloaded only when you ask. MailOps never opens or previews them; inspect downloaded files with care.</p>
+    <Failure error={download.error} />
+    <div className="table-scroll"><table>
+      <thead><tr><th>Name</th><th>Type</th><th>Size</th><th>Inline</th><th>Fetch status</th><th><span className="visually-hidden">Download</span></th></tr></thead>
+      <tbody>{attachments.map(attachment => <tr key={attachment.id}>
+        <td>{attachment.name || '(Unnamed)'}</td>
+        <td><code>{attachment.content_type || '—'}</code></td>
+        <td>{formatSize(attachment.size_bytes)}</td>
+        <td>{attachment.is_inline ? 'Yes' : 'No'}</td>
+        <td><Tag tone={attachment.fetch_status === 'fetched' ? 'good' : attachment.fetch_status === 'unfetched' ? '' : 'warning'}>{labelFor(attachment.fetch_status)}</Tag>{attachment.fetched_at && <p className="small">{dateTime(attachment.fetched_at)}</p>}</td>
+        <td>{attachment.fetch_status === 'too_large' ? <span className="small">Too large to download</span>
+          : <button className="secondary" type="button" disabled={download.busy} aria-label={`Download ${attachment.name || 'attachment'}`} onClick={() => {
+            setCurrent(attachment.id)
+            void download.run(async () => {
+              try { await downloadAttachment(itemID, attachment, csrf) }
+              finally { onDownloaded?.() }
+            })
+          }}>{download.busy && current === attachment.id ? 'Downloading…' : 'Download'}</button>}</td>
+      </tr>)}</tbody>
+    </table></div>
+  </section>
+}
+
+export function MailEvidence({ data, csrf, onChange }: { data: Evidence; csrf?: string; onChange?: () => void }) {
   const item = data.item
+  const folderName = useFolderNames()
+  const removed = list(item.removed_folder_ids)
+  const attachments = list(data.revision?.attachments)
+  const identity = data.identity_state || ''
   return <>
     <h3>{item.subject || '(No subject)'}</h3>
     <dl className="facts compact">
@@ -44,7 +92,10 @@ export function MailEvidence({ data }: { data: Evidence }) {
       <div><dt>Received</dt><dd>{dateTime(item.received_at)}</dd></div>
       <div><dt>Sent</dt><dd>{dateTime(item.sent_at)}</dd></div>
       <div><dt>Logical Email</dt><dd>{data.logical_email_id || '—'}</dd></div>
-      <div><dt>Identity</dt><dd>{labelFor(data.identity_state || '')}</dd></div>
+      <div><dt>Identity</dt><dd><Tag tone={identity === 'observed' ? 'good' : 'warning'}>{labelFor(identity)}</Tag>{identityNotes[identity] && <p className="small">{identityNotes[identity]}</p>}</dd></div>
+      <div><dt>Folders</dt><dd>{list(item.folder_ids).length ? list(item.folder_ids).map(folderName).join(', ') : '—'}</dd></div>
+      {!!removed.length && <div><dt>Removed from</dt><dd>{removed.map(folderName).join(', ')}<p className="small">No longer observed in these folders; earlier evidence is kept.</p></dd></div>}
+      {data.observed_as && <div><dt>Now observed as</dt><dd><a href={`#/mail/${encodeURIComponent(data.observed_as)}`}>another copy of this email</a><p className="small">Same Logical Email in a selected folder; case links resolve through it.</p></dd></div>}
       <div><dt>Classification</dt><dd>{item.candidate ? 'Candidate' : 'Excluded'}{item.reason ? ` · ${item.reason}` : ''}</dd></div>
     </dl>
     <OutlookLink value={item.web_link} />
@@ -52,7 +103,9 @@ export function MailEvidence({ data }: { data: Evidence }) {
     {data.revision && <>
       <p className="small">Evidence revision <code>{data.revision.id}</code> · {dateTime(data.revision.recorded_at)}</p>
       {data.revision.body_text ? <div className="mail-body" tabIndex={0} aria-label="Plain-text mail body">{data.revision.body_text}</div> : <Empty>This revision has no plain-text body.</Empty>}
+      {!!attachments.length && <Attachments itemID={item.id} attachments={attachments} csrf={csrf} onDownloaded={onChange} />}
     </>}
+    {!data.revision && item.has_attachments && <p className="small">This email has attachments. Fetch the body to list them.</p>}
   </>
 }
 
@@ -100,7 +153,7 @@ export function MailDetail({ csrf, id }: { csrf: string; id: string }) {
       {detail.loading && !evidence && <Notice>Loading email evidence…</Notice>}
       <Failure error={detail.error} retry={detail.reload} />
       <Failure error={body.error} />
-      {shown && <MailEvidence data={shown} />}
+      {shown && <MailEvidence data={shown} csrf={csrf} onChange={() => { setEvidence(undefined); detail.reload() }} />}
     </Card>
     {shown && <>
       <Card title="Classification and analysis">

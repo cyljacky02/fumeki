@@ -4,7 +4,9 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -401,6 +403,71 @@ func protectedDirectory(dir string) (string, error) {
 
 func isUNCPath(p string) bool {
 	return strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, `//`)
+}
+
+// ResetPrivateSubdir clears any leftover files from a named subdirectory
+// inside db.Dir and recreates it with OS-enforced private permissions (0700 on
+// Unix; protected NTFS DACLs + Owner=CurrentUser on Windows, ADR 0012).
+func (db *DB) ResetPrivateSubdir(name string) (string, error) {
+	full, err := db.privateSubdirPath(name)
+	if err != nil {
+		return "", err
+	}
+	if info, err := os.Lstat(full); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return "", errors.New("private subdirectory must be a directory, not a symlink or file")
+		}
+		if err := os.RemoveAll(full); err != nil {
+			return "", err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	if err := ensurePrivateDir(full); err != nil {
+		return "", err
+	}
+	return full, nil
+}
+
+// NewPrivateTempDir creates a unique private scratch directory inside a named
+// private subdirectory of db.Dir, hardened by ensurePrivateDir.
+func (db *DB) NewPrivateTempDir(parentSubdir, prefix string) (string, error) {
+	parent, err := db.privateSubdirPath(parentSubdir)
+	if err != nil {
+		return "", err
+	}
+	if err := ensurePrivateDir(parent); err != nil {
+		return "", err
+	}
+	if prefix == "" || strings.ContainsAny(prefix, `/\:`) || strings.Contains(prefix, "..") {
+		return "", errors.New("invalid scratch directory prefix")
+	}
+	var suffix [12]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return "", fmt.Errorf("scratch directory entropy unavailable: %w", err)
+	}
+	child := filepath.Join(parent, prefix+hex.EncodeToString(suffix[:]))
+	if !isWithinDir(child, parent) {
+		return "", errors.New("scratch directory escapes parent")
+	}
+	if err := ensurePrivateDir(child); err != nil {
+		return "", err
+	}
+	return child, nil
+}
+
+func (db *DB) privateSubdirPath(name string) (string, error) {
+	if db == nil || db.Dir == "" {
+		return "", errors.New("store data directory unavailable")
+	}
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\:`) {
+		return "", errors.New("invalid private subdirectory name")
+	}
+	full := filepath.Join(db.Dir, name)
+	if !isWithinDir(full, db.Dir) || full == db.Dir {
+		return "", errors.New("private subdirectory escapes data directory")
+	}
+	return full, nil
 }
 
 func readBounded(r io.Reader, maxBytes int64) ([]byte, error) {

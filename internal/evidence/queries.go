@@ -62,43 +62,79 @@ func (s *Service) replyCandidates(ctx context.Context, tx *sql.Tx, item mailsync
 	if revision == "" {
 		return out, nil
 	}
-	messageID := canonicalMessageID(item.InternetMessageID)
-	if messageID == "" {
-		return out, nil
+	type candidate struct {
+		id, fingerprint, ref, logicalID string
+		reverse                         bool
 	}
-	var logicalID string
-	err := tx.QueryRowContext(ctx, `SELECT l.id FROM evidence_revisions r JOIN logical_emails l ON l.id=r.logical_email_id WHERE r.id=? AND l.identity_state='observed'
-		AND (SELECT count(*) FROM logical_emails WHERE tenant_id=l.tenant_id AND mailbox_id=l.mailbox_id AND message_id=l.message_id)=1`, revision).Scan(&logicalID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return out, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	rows, err := tx.QueryContext(ctx, `SELECT r.item_id,r.fingerprint,r.id,r.logical_email_id,0 AS origin FROM evidence_reply_headers h
-		JOIN evidence_revisions r ON r.id=h.revision_id WHERE h.message_id=? AND r.item_id<>? AND r.logical_email_id<>?
-		UNION ALL
-		SELECT item_id,fingerprint,ref,'',1 FROM evidence_observed_reply_headers WHERE message_id=? AND item_id<>?
-		ORDER BY origin,1,3`, messageID, item.ID, logicalID, messageID, item.ID)
-	if err != nil {
-		return nil, err
-	}
-	type candidate struct{ id, fingerprint, ref, logicalID string }
 	var matches []candidate
-	for rows.Next() {
+	messageID := canonicalMessageID(item.InternetMessageID)
+	var logicalID string
+	if messageID != "" {
+		err := tx.QueryRowContext(ctx, `SELECT l.id FROM evidence_revisions r JOIN logical_emails l ON l.id=r.logical_email_id WHERE r.id=? AND l.identity_state='observed'
+			AND (SELECT count(*) FROM logical_emails WHERE tenant_id=l.tenant_id AND mailbox_id=l.mailbox_id AND message_id=l.message_id)=1`, revision).Scan(&logicalID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+		if err == nil {
+			// Forward: observations whose In-Reply-To / References point to this item.
+			rows, err := tx.QueryContext(ctx, `SELECT r.item_id,r.fingerprint,r.id,r.logical_email_id,0 AS origin FROM evidence_reply_headers h
+				JOIN evidence_revisions r ON r.id=h.revision_id WHERE h.message_id=? AND r.item_id<>? AND r.logical_email_id<>?
+				UNION ALL
+				SELECT item_id,fingerprint,ref,'',1 FROM evidence_observed_reply_headers WHERE message_id=? AND item_id<>?
+				ORDER BY origin,1,3`, messageID, item.ID, logicalID, messageID, item.ID)
+			if err != nil {
+				return nil, err
+			}
+			for rows.Next() {
+				var c candidate
+				var origin int
+				if err := rows.Scan(&c.id, &c.fingerprint, &c.ref, &c.logicalID, &origin); err != nil {
+					rows.Close()
+					return nil, err
+				}
+				matches = append(matches, c)
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if err := rows.Close(); err != nil {
+				return nil, err
+			}
+		}
+	}
+	// Reverse: when an earlier original arrives late (for example via Backfill)
+	// after a reply already created a Mail Case, match unique observed parents
+	// referenced by this item's reply headers.
+	revRows, err := tx.QueryContext(ctx, `WITH refs(message_id) AS (
+			SELECT message_id FROM evidence_reply_headers WHERE revision_id=?
+			UNION
+			SELECT message_id FROM evidence_observed_reply_headers WHERE item_id=? AND fingerprint=?
+		)
+		SELECT r.item_id,r.fingerprint,r.id,r.logical_email_id FROM refs
+		JOIN logical_emails l ON l.tenant_id=? AND l.mailbox_id=? AND l.message_id=refs.message_id AND l.identity_state='observed'
+		JOIN evidence_revisions r ON r.logical_email_id=l.id
+		WHERE r.item_id<>? AND r.logical_email_id<>?
+		  AND (SELECT count(*) FROM logical_emails WHERE tenant_id=l.tenant_id AND mailbox_id=l.mailbox_id AND message_id=l.message_id)=1
+		ORDER BY r.item_id,r.id`,
+		revision, item.ID, item.Fingerprint, item.Mailbox.TenantID, item.Mailbox.ID, item.ID, logicalID)
+	if err != nil {
+		return nil, err
+	}
+	for revRows.Next() {
 		var c candidate
-		var origin int
-		if err := rows.Scan(&c.id, &c.fingerprint, &c.ref, &c.logicalID, &origin); err != nil {
-			rows.Close()
+		c.reverse = true
+		if err := revRows.Scan(&c.id, &c.fingerprint, &c.ref, &c.logicalID); err != nil {
+			revRows.Close()
 			return nil, err
 		}
 		matches = append(matches, c)
 	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
+	if err := revRows.Err(); err != nil {
+		revRows.Close()
 		return nil, err
 	}
-	if err := rows.Close(); err != nil {
+	if err := revRows.Close(); err != nil {
 		return nil, err
 	}
 	seenItems, seenLogical := make(map[string]bool), make(map[string]bool)
@@ -106,22 +142,30 @@ func (s *Service) replyCandidates(ctx context.Context, tx *sql.Tx, item mailsync
 		if seenItems[c.id] {
 			continue
 		}
-		reply, err := s.mail.ItemTx(ctx, tx, c.id)
+		other, err := s.mail.ItemTx(ctx, tx, c.id)
 		if err != nil {
 			return nil, err
 		}
-		if reply.Mailbox != item.Mailbox || reply.Fingerprint != c.fingerprint || canonicalMessageID(reply.InternetMessageID) == messageID {
+		if other.Mailbox != item.Mailbox || other.Fingerprint != c.fingerprint {
 			continue
 		}
-		if !item.SentAt.IsZero() && !reply.SentAt.IsZero() && reply.SentAt.Before(item.SentAt) {
+		if messageID != "" && canonicalMessageID(other.InternetMessageID) == messageID {
 			continue
+		}
+		if !item.SentAt.IsZero() && !other.SentAt.IsZero() {
+			if c.reverse && other.SentAt.After(item.SentAt) {
+				continue
+			}
+			if !c.reverse && other.SentAt.Before(item.SentAt) {
+				continue
+			}
 		}
 		seenItems[c.id] = true
 		if c.logicalID != "" && seenLogical[c.logicalID] {
 			continue
 		}
 		seenLogical[c.logicalID] = true
-		out = append(out, ReplyMatch{Item: reply, EvidenceID: c.ref})
+		out = append(out, ReplyMatch{Item: other, EvidenceID: c.ref})
 		if len(out) == 100 {
 			break
 		}
@@ -158,11 +202,19 @@ func (s *Service) detail(ctx context.Context, itemID string) (Detail, error) {
 		return Detail{}, err
 	}
 	if conflicts > 1 {
-		out.IdentityState = "collision"
+		out.IdentityState = "collision_review"
 	}
 	out.Revision, err = readRevision(ctx, tx, item.ID, id)
 	if err != nil {
 		return Detail{}, err
+	}
+	if out.Revision.Attachments, err = readAttachments(ctx, tx, id); err != nil {
+		return Detail{}, err
+	}
+	if !item.Candidate {
+		if out.ObservedAs, err = s.activeCopy(ctx, tx, item.ID, out.LogicalEmailID); err != nil {
+			return Detail{}, err
+		}
 	}
 	matches, err := s.replyCandidates(ctx, tx, item, id)
 	if err != nil {
@@ -173,6 +225,60 @@ func (s *Service) detail(ctx context.Context, itemID string) (Detail, error) {
 	}
 	out.Status, out.Reason = "available", ""
 	return out, tx.Commit()
+}
+
+// activeCopy finds another Mailbox Item with evidence in the same Logical
+// Email that is a current candidate. Collision and pending identities have
+// their own Logical Emails, so they never qualify.
+func (s *Service) activeCopy(ctx context.Context, tx *sql.Tx, itemID, logicalID string) (string, error) {
+	if logicalID == "" {
+		return "", nil
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT item_id FROM evidence_revisions WHERE logical_email_id=? AND item_id<>? ORDER BY item_id`, logicalID, itemID)
+	if err != nil {
+		return "", err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return "", err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Close(); err != nil {
+		return "", err
+	}
+	for _, id := range ids {
+		other, err := s.mail.ItemTx(ctx, tx, id)
+		if err != nil {
+			return "", err
+		}
+		if other.Candidate {
+			return id, nil
+		}
+	}
+	return "", nil
+}
+
+// ActiveCopyTx resolves a Mailbox Item that is no longer observed to a
+// still-observed copy of the same Logical Email, for case link resolution.
+func (s *Service) ActiveCopyTx(ctx context.Context, tx *sql.Tx, itemID string) (mailsync.Item, bool, error) {
+	var logicalID string
+	err := tx.QueryRowContext(ctx, `SELECT logical_email_id FROM evidence_revisions WHERE item_id=? ORDER BY recorded_at DESC LIMIT 1`, itemID).Scan(&logicalID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return mailsync.Item{}, false, nil
+	}
+	if err != nil {
+		return mailsync.Item{}, false, err
+	}
+	id, err := s.activeCopy(ctx, tx, itemID, logicalID)
+	if err != nil || id == "" {
+		return mailsync.Item{}, false, err
+	}
+	item, err := s.mail.ItemTx(ctx, tx, id)
+	return item, err == nil, err
 }
 
 // Revision returns an audited historical revision for the given Mailbox Item.
